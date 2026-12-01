@@ -392,11 +392,19 @@ final class LoginItem: ObservableObject {
 struct ServicesView: View {
     @ObservedObject var model: AppModel
     @AppStorage("folderToken") private var folderToken = ""
-    @AppStorage("codexModel") private var codexModel = "gpt-6.1-sol"
+    @AppStorage("codexModel") private var codexModel = ""
     @AppStorage("codexEffort") private var codexEffort = "medium"
     @AppStorage("localURL") private var localURL = "http://localhost:11434/v1"
     @AppStorage("localModel") private var localModel = "qwen3:8b"
-    @AppStorage("whisperModel") private var whisperModel = "~/Downloads/ggml-small-q5_1.bin"
+    @AppStorage("whisperModel") private var whisperModel = ""
+    @AppStorage("whisperLang") private var whisperLang = "zh"
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let v = info?["CFBundleShortVersionString"] as? String ?? "开发版"
+        let b = info?["CFBundleVersion"] as? String
+        return b.map { "\(v)（\($0)）" } ?? v
+    }
     @AppStorage("cleanupDevice") private var cleanupDevice = false
     @AppStorage("autoProcess") private var autoProcess = false
     @StateObject private var login = LoginItem()
@@ -434,7 +442,7 @@ struct ServicesView: View {
                 TextField("保存到的文件夹", text: $folderToken, prompt: Text("留空则放在云盘根目录"))
             }
             Section("Codex") {
-                TextField("模型", text: $codexModel)
+                TextField("模型", text: $codexModel, prompt: Text("留空用 Codex 自带的默认模型"))
                 Picker("推理强度", selection: $codexEffort) {
                     Text("低").tag("low"); Text("中").tag("medium"); Text("高").tag("high")
                 }
@@ -448,7 +456,16 @@ struct ServicesView: View {
                 }
                 TextField("模型服务地址", text: $localURL)
                 TextField("整理模型", text: $localModel)
-                TextField("转写模型文件", text: $whisperModel)
+                TextField("转写模型文件", text: $whisperModel, prompt: Text("whisper.cpp 的 ggml 模型文件路径"))
+                Picker("转写语言", selection: $whisperLang) {
+                    Text("中文").tag("zh"); Text("英文").tag("en"); Text("自动识别").tag("auto")
+                }
+            }
+            Section("关于") {
+                LabeledContent("版本") { Text(appVersion).textSelection(.enabled) }
+                LabeledContent("源码") {
+                    Link("github.com/ZhmAAA/debrief", destination: URL(string: "https://github.com/ZhmAAA/debrief")!)
+                }
             }
         }
         .formStyle(.grouped)

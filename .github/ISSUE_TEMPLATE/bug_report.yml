@@ -39,7 +39,7 @@ body:
     id: versions
     attributes:
       label: 版本
-      description: Debrief 版本（设置里或 CHANGELOG 可查）和 macOS 版本
+      description: Debrief 版本（设置 › 服务 › 关于 里可以看到）和 macOS 版本
       placeholder: 例如 Debrief 0.4.0，macOS 26.1
     validations:
       required: true

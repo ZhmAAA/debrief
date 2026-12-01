@@ -99,6 +99,8 @@ final class AppModel: NSObject, ObservableObject {
     private var queue: [RecordingGroup] = []
     private var process: Process?
     private var volumeURL: URL?
+    /// 已经导入过、还插着的设备（按挂载路径）。再插上一支时只导入新插的那支。
+    private var importedVolumes: Set<String> = []
     private var mediaName = ""
     private var iconTimer: Timer?
     /// 处理期间阻止 Mac 休眠（合盖除外），长会议等妙记时不会断
@@ -216,39 +218,55 @@ final class AppModel: NSObject, ObservableObject {
     func checkVolumes(notify: Bool) async {
         let vols = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
-        var found: (URL, String)?
+        // 双发一收充电盒同时连着两支发射器时会挂上两个卷：每一个都要导入，不能只导第一个
+        var found: [(url: URL, media: String)] = []
         for v in vols where v.path.hasPrefix("/Volumes/") {
-            if let name = recorderMediaName(v) { found = (v, name); break }
+            if let name = recorderMediaName(v) { found.append((v, name)) }
         }
-        // DiskArbitration 报的介质名形如 "Wireless Mic Tx Media"，去掉末尾的 Media
-        let cleanedMedia = found.map {
-            $0.1.replacingOccurrences(of: #"\s+Media$"#, with: "", options: .regularExpression)
-        }
-        guard let (vol, _) = found, let media = cleanedMedia else {
+        importedVolumes.formIntersection(found.map(\.url.path))  // 拔掉的设备下次插上要重新导入
+        guard let first = found.first else {
             volumeURL = nil
             device = .disconnected
             return
         }
-        mediaName = media
+        // DiskArbitration 报的介质名形如 "Wireless Mic Tx Media"，去掉末尾的 Media
+        mediaName = first.media.replacingOccurrences(of: #"\s+Media$"#, with: "", options: .regularExpression)
+        if found.count > 1 { mediaName += " 等 \(found.count) 个设备" }
         updateDeviceName()
-        if volumeURL == vol, device != .disconnected { return }
-        volumeURL = vol
+        let pending = found.map(\.url).filter { !importedVolumes.contains($0.path) }
+        if pending.isEmpty, device != .disconnected { return }
+        volumeURL = first.url
         device = .importing
-        var args = ["import", "--volume", vol.path]
-        if defaults.bool(forKey: "cleanupDevice") { args += ["--cleanup-days", "7"] }
-        let res = try? await Core.decode(ImportOutput.self, args)
+        var imported = 0, total = 0, unknown = 0
+        var errors: [String] = []
+        var fatal: String?
+        for vol in pending {
+            var args = ["import", "--volume", vol.path]
+            if defaults.bool(forKey: "cleanupDevice") { args += ["--cleanup-days", "7"] }
+            let res = try? await Core.decode(ImportOutput.self, args)
+            guard FileManager.default.fileExists(atPath: vol.path) else { continue }  // 导入途中被拔掉
+            importedVolumes.insert(vol.path)
+            if let err = res?.error ?? (res == nil ? "导入失败，请重新插上设备" : nil) {
+                fatal = fatal ?? err
+                continue
+            }
+            imported += res?.imported ?? 0
+            total += res?.total ?? 0
+            unknown += res?.unknown ?? 0
+            errors += res?.errors ?? []
+        }
         await refresh()
-        // 导入途中设备被拔掉：卸载事件已经把状态改成“未连接”，不要再覆盖成“已连接”
-        guard volumeURL == vol, FileManager.default.fileExists(atPath: vol.path) else { return }
-        let imported = res?.imported ?? 0
-        if let err = res?.error ?? (res == nil ? "导入失败，请重新插上设备" : nil) {
+        // 导入途中设备都被拔掉：卸载事件已经把状态改成“未连接”，不要再覆盖成“已连接”
+        guard volumeURL != nil, found.contains(where: { FileManager.default.fileExists(atPath: $0.url.path) })
+        else { return }
+        if let err = fatal {
             device = .attention(err)
-        } else if let errs = res?.errors, !errs.isEmpty {
-            device = .attention("有 \(errs.count) 个文件没导入：\(errs[0])")
-        } else if (res?.total ?? 0) == 0, let n = res?.unknown, n > 0 {
-            device = .attention("设备里有 \(n) 个录音文件认不出来")
+        } else if !errors.isEmpty {
+            device = .attention("有 \(errors.count) 个文件没导入：\(errors[0])")
+        } else if total == 0, unknown > 0 {
+            device = .attention("设备里有 \(unknown) 个录音文件认不出来")
         } else {
-            device = .connected(newCount: imported, total: res?.total ?? 0)
+            device = .connected(newCount: imported, total: total)
         }
         if imported > 0 {
             let fresh = groups.filter(\.needsWork).map(\.id)
@@ -278,7 +296,7 @@ final class AppModel: NSObject, ObservableObject {
     func checkHealth() async {
         let args = ["doctor", "--asr", asr, "--engine", engine,
                     "--local-url", setting("localURL", "http://localhost:11434/v1"),
-                    "--whisper-model", setting("whisperModel", "~/Downloads/ggml-small-q5_1.bin")]
+                    "--whisper-model", setting("whisperModel", "")]
         if let h = try? await Core.decode(Health.self, args) { health = h }
     }
 
@@ -498,12 +516,14 @@ final class AppModel: NSObject, ObservableObject {
 
         var args = ["run", "--group", g.id, "--asr", asr, "--engine", engine,
                     "--template", tpls.map(\.id).joined(separator: ","),
-                    "--codex-model", setting("codexModel", "gpt-6.1-sol"),
+                    "--codex-model", setting("codexModel", ""),
                     "--codex-effort", setting("codexEffort", "medium"),
                     "--local-url", setting("localURL", "http://localhost:11434/v1"),
                     "--local-model", setting("localModel", "qwen3:8b"),
-                    "--whisper-model", setting("whisperModel", "~/Downloads/ggml-small-q5_1.bin")]
-        if !note.isEmpty { args += ["--note", note] }
+                    "--whisper-model", setting("whisperModel", ""),
+                    "--whisper-lang", setting("whisperLang", "zh")]
+        // 用 --note=… 一起传：补充说明以“-”开头时不会被当成另一个参数
+        if !note.isEmpty { args.append("--note=\(note)") }
         let folder = setting("folderToken", "")
         if !folder.isEmpty { args += ["--folder-token", folder] }
         if CommandLine.arguments.contains("--no-publish") { args.append("--no-publish") }
