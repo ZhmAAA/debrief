@@ -14,7 +14,7 @@
 """
 import argparse, contextlib, datetime as dt, fcntl, hashlib, json, os, re, shutil, signal, struct
 import subprocess, sys, tempfile, time
-import urllib.request
+import urllib.error, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -904,17 +904,71 @@ def run_codex(prompt, job, a):
     return o.read_text()
 
 
+LOCAL_CTX_MIN, LOCAL_CTX_MAX = 8192, 16384  # 16GB 内存的 Mac 跑 8B 模型，16k 上下文比较稳妥
+LOCAL_SINGLE_PASS = 12000  # 逐字稿不超过这么多字，一次整理；更长的先分段提炼
+LOCAL_CHUNK = 8000
+_ollama_root = {}
+
+
+def ollama_root(url):
+    """本地服务是不是 Ollama。是的话返回它的根地址（去掉 /v1），否则 None。
+    Ollama 的 OpenAI 兼容接口不认 num_ctx，默认上下文只有 2k~4k，超出部分会被悄悄丢掉，
+    所以要换成它自己的 /api/chat 接口才能把上下文开够。"""
+    base = url.rstrip("/")
+    if base not in _ollama_root:
+        root = base[:-3] if base.endswith("/v1") else base
+        try:
+            with urllib.request.urlopen(root + "/api/version", timeout=3) as r:
+                ok = "version" in json.load(r)
+        except Exception:
+            ok = False
+        _ollama_root[base] = root if ok else None
+    return _ollama_root[base]
+
+
+def context_size(prompt):
+    """按提示词长度估算要开多大的上下文（中文大约一个字一个 token，再给输出留 3000）。"""
+    need = int(len(prompt) * 1.1) + 3000
+    size = LOCAL_CTX_MIN
+    while size < need and size < LOCAL_CTX_MAX:
+        size *= 2
+    return min(size, LOCAL_CTX_MAX)
+
+
+def post_json(url, payload, timeout=1800):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
 def run_local_llm(prompt, job, a):
-    req = urllib.request.Request(
-        a.local_url.rstrip("/") + "/chat/completions",
-        data=json.dumps({"model": a.local_model, "stream": False,
-                         "messages": [{"role": "user", "content": prompt}]}).encode(),
-        headers={"Content-Type": "application/json"})
+    messages = [{"role": "user", "content": prompt}]
+    root = ollama_root(a.local_url)
     try:
-        res = json.load(urllib.request.urlopen(req, timeout=1800))
+        if root:
+            res = post_json(root + "/api/chat", {
+                "model": a.local_model, "stream": False, "messages": messages,
+                "options": {"num_ctx": context_size(prompt)}})
+            text = (res.get("message") or {}).get("content", "")
+            if res.get("done_reason") == "length":
+                raise RuntimeError("本地模型的输出被截断了，可以换一个上下文更大的模型，或改用 Codex 整理。")
+        else:
+            res = post_json(a.local_url.rstrip("/") + "/chat/completions",
+                            {"model": a.local_model, "stream": False, "messages": messages})
+            choice = res["choices"][0]
+            text = choice["message"]["content"]
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError("本地模型的输出被截断了，请在模型服务里把上下文长度调大，或改用 Codex 整理。")
+    except RuntimeError:
+        raise
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:200]
+        raise RuntimeError(f"本地模型服务报错（{e.code}）：{detail}")
     except Exception as e:
-        raise RuntimeError(f"本地运行时不可用（{a.local_url}）：{e}")
-    text = res["choices"][0]["message"]["content"]
+        raise RuntimeError(f"本地模型服务不可用（{a.local_url}）：{e}")
+    if not text.strip():
+        raise RuntimeError("本地模型没有返回内容，请确认模型名称是否正确。")
     return re.sub(r"<think>.*?</think>", "", text, flags=re.S)
 
 
@@ -926,8 +980,8 @@ def ai_process(transcript, tpl, group, job, a, stage_id):
             f"录音时间：{start:%Y-%m-%d %H:%M}　时长：{group['duration_text']}"]
     body = transcript
     # 本地小模型上下文有限：长逐字稿先分段提炼，再按模板汇总
-    if a.engine == "local" and len(transcript) > 12000:
-        chunks = [transcript[i:i + 8000] for i in range(0, len(transcript), 8000)]
+    if a.engine == "local" and len(transcript) > LOCAL_SINGLE_PASS:
+        chunks = [transcript[i:i + LOCAL_CHUNK] for i in range(0, len(transcript), LOCAL_CHUNK)]
         notes = []
         for i, c in enumerate(chunks, 1):
             stage(stage_id, "progress", msg=f"分段提炼 {i}/{len(chunks)}")
@@ -955,6 +1009,15 @@ def split_topic(raw):
             rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
             return topic[:40], rest
     return "", text
+
+
+MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+
+
+def strip_images(body):
+    """AI 整理出来的正文里不该有图片。飞书写入 Markdown 时会去下载图片地址，
+    万一逐字稿里的话诱导模型写出一个图片链接，就成了把内容带出去的通道，所以发布前去掉，只留说明文字。"""
+    return MD_IMAGE_RE.sub(lambda m: m.group(1), body)
 
 
 def publish_doc(job, a, title, text, fname):
@@ -1101,7 +1164,7 @@ def cmd_run(a):
                 title = tpl.get("doc_title", "{date} {topic}").format_map(
                     _KeepUnknown(date=f"{start:%Y-%m-%d}", topic=topic))
                 stage(cur, "progress", msg="写入飞书文档")
-                url = publish_doc(job, a, title, header(name) + "\n\n" + escape_md(body) + "\n",
+                url = publish_doc(job, a, title, header(name) + "\n\n" + escape_md(strip_images(body)) + "\n",
                                   f"doc_{tid}.md")
                 record(tid, name, title, url)
 
