@@ -110,6 +110,8 @@ final class AppModel: NSObject, ObservableObject {
     private var queue: [RecordingGroup] = []
     private var process: Process?
     private var volumeURL: URL?
+    /// 现在插着的录音设备（可能不止一个），右键“在访达中显示设备上的文件”用
+    @Published var recorderVolumes: [URL] = []
     /// 已经导入过、还插着的设备（按挂载路径）。再插上一支时只导入新插的那支。
     private var importedVolumes: Set<String> = []
     private var mediaName = ""
@@ -244,6 +246,7 @@ final class AppModel: NSObject, ObservableObject {
         // 双发一收充电盒同时连着两支发射器时会挂上两个卷：每一个都要导入，不能只导第一个
         let found = await Task.detached(priority: .userInitiated) { Self.scanRecorders() }.value
         importedVolumes.formIntersection(found.map(\.url.path))  // 拔掉的设备下次插上要重新导入
+        recorderVolumes = found.map(\.url)
         guard let first = found.first else {
             volumeURL = nil
             device = .disconnected
@@ -406,6 +409,50 @@ final class AppModel: NSObject, ObservableObject {
             _ = try? await Core.run(["unhide", "--group", g.id])
             await refresh()
         }
+    }
+
+    // MARK: 在访达中显示
+
+    /// 本机录音库里这场录音的片段：打开访达并选中它们
+    func revealLocal(_ g: RecordingGroup) {
+        Task {
+            let res = try? await Core.decode(Located.self, ["locate", "--group", g.id])
+            let urls = (res?.local ?? []).map { URL(fileURLWithPath: $0) }
+            if urls.isEmpty {
+                let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Debrief/recordings")
+                explain("本机没有找到这场录音的文件", "可能已经被手动删除或移动。已打开本地录音库。")
+                NSWorkspace.shared.open(folder)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            }
+        }
+    }
+
+    /// 插着的设备上，这场录音对应的原始文件
+    func revealOnDevice(_ g: RecordingGroup) {
+        let vols = recorderVolumes
+        Task {
+            var args = ["locate", "--group", g.id]
+            for v in vols { args += ["--volume", v.path] }
+            let res = try? await Core.decode(Located.self, args)
+            let urls = (res?.device ?? []).map { URL(fileURLWithPath: $0) }
+            if urls.isEmpty {
+                explain("设备上没有这场录音",
+                        "可能已经从设备上清理掉了，或者是从另一台设备导入的。本机的文件还在，可以用“在访达中显示本机文件”。")
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            }
+        }
+    }
+
+    private func explain(_ title: String, _ text: String) {
+        guard !Self.isHeadless else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "好")
+        alert.runModal()
     }
 
     func toggle(_ g: RecordingGroup) {

@@ -617,6 +617,39 @@ def cmd_account(a):
     return 0
 
 
+def cmd_locate(a):
+    """一场录音的文件在哪：本机录音库里的片段，以及（插着的）设备上对应的原始文件。
+
+    本机文件名可能和设备上不同（同名不同内容时另存过），所以按导入记录反查；
+    录音放在设备根目录时，设备上没有那层文件夹；本机用的是原始版本、设备上只剩处理后
+    版本（或反过来）时，也算找到。"""
+    g = {x["id"]: x for x in library_groups()}.get(a.group)
+    if not g:
+        out({"error": f"找不到录音 {a.group}"})
+        return 1
+    local = [s["path"] for s in g["segments"] if Path(s["path"]).exists()]
+    reverse = {}
+    for key, rec in (load_json(STATE, {}).get("imported") or {}).items():
+        session, _, name = key.partition("/")
+        reverse[f"{session}/{(rec or {}).get('stored') or name}"] = (session, name)
+    device = []
+    for p in (s["path"] for s in g["segments"]):
+        rel = Path(p).relative_to(REC)
+        session, name = reverse.get(rel.as_posix(), (rel.parts[0], rel.name))
+        swapped = re.sub(r"_(orig|edit)(?=\.wav$)",
+                         lambda m: "_edit" if m.group(1) == "orig" else "_orig", name, flags=re.I)
+        hit = None
+        for vol in a.volume or []:
+            base = Path(vol) if session == ROOT_SESSION else Path(vol) / session
+            hit = next((str(c) for c in (base / name, base / swapped) if c.exists()), None)
+            if hit:
+                break
+        if hit and hit not in device:
+            device.append(hit)
+    out({"local": local, "device": device, "segments": len(g["segments"])})
+    return 0
+
+
 def cmd_hide(a):
     """从列表移除一场录音：整组隐藏，以后插上设备也不再导入。
     本地文件和设备上的原文件都不删，`unhide` 可以恢复。"""
@@ -1322,6 +1355,9 @@ def main():
     p.add_argument("--group", required=True)
     p = sub.add_parser("unhide")
     p.add_argument("--group", required=True)
+    p = sub.add_parser("locate")
+    p.add_argument("--group", required=True)
+    p.add_argument("--volume", action="append", help="插着的设备，可以给多个")
     p = sub.add_parser("doctor")
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
     p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
@@ -1331,7 +1367,8 @@ def main():
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
                 "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account,
-                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor}[a.cmd](a) or 0
+                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor,
+                "locate": cmd_locate}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})
         return 1

@@ -312,6 +312,71 @@ class ImportTests(TempHome):
         self.assertIn("error", res)
 
 
+# ---------- 文件在哪（右键“在访达中显示”）----------
+class LocateTests(TempHome):
+    def locate(self, volumes=None):
+        groups = d.library_groups()
+        self.assertEqual(len(groups), 1)
+        args = SimpleNamespace(group=groups[0]["id"], volume=volumes)
+        return self.call(d.cmd_locate, args)
+
+    def test_local_and_device(self):
+        a = self.device_file(SESSION, seg_name(1, 1, "20261201_100001"))
+        b = self.device_file(SESSION, seg_name(1, 2, "20261201_100030"))
+        self.do_import()
+        res = self.locate([str(self.vol)])
+        self.assertEqual(len(res["local"]), 2)
+        self.assertTrue(all(Path(p).parent == d.REC / SESSION for p in res["local"]))
+        self.assertEqual(sorted(res["device"]), sorted([str(a), str(b)]))
+
+    def test_no_device_connected(self):
+        self.device_file(SESSION, seg_name(1, 1, "20261201_100001"))
+        self.do_import()
+        res = self.locate(None)
+        self.assertEqual(len(res["local"]), 1)
+        self.assertEqual(res["device"], [])
+
+    def test_device_root_files(self):
+        src = make_wav(self.vol / seg_name(0, 1, "20261201_090000"), 2)
+        self.do_import()
+        self.assertEqual(self.locate([str(self.vol)])["device"], [str(src)])
+
+    def test_cleaned_from_device(self):
+        src = self.device_file(SESSION, seg_name(1, 1, "20261201_100001"))
+        self.do_import()
+        src.unlink()
+        res = self.locate([str(self.vol)])
+        self.assertEqual(len(res["local"]), 1)
+        self.assertEqual(res["device"], [])
+
+    def test_only_edit_left_on_device(self):
+        orig = self.device_file(SESSION, seg_name(1, 1, "20261201_100001", "orig"))
+        self.do_import()
+        orig.unlink()
+        edit = self.device_file(SESSION, seg_name(1, 1, "20261201_100001", "edit"))
+        self.assertEqual(self.locate([str(self.vol)])["device"], [str(edit)])
+
+    def test_collision_copy_maps_back_to_device_name(self):
+        # 设备时钟重复：同名不同内容，本机另存成带后缀的文件名，设备上还是原名
+        name = seg_name(1, 1, "20261201_100001")
+        src = self.device_file(SESSION, name, amplitude=1000)
+        self.do_import()
+        shutil.rmtree(d.REC)  # 只留第二次导入的那份，便于单独定位
+        d.STATE.unlink()
+        self.do_import()
+        stored = self.local_names(SESSION)
+        self.assertEqual(stored, [name])
+        # 模拟另存：把本机文件改名，导入记录指向新名字
+        renamed = d.REC / SESSION / name.replace(".wav", "_1796000000.wav")
+        (d.REC / SESSION / name).rename(renamed)
+        state = json.loads(d.STATE.read_text())
+        state["imported"][f"{SESSION}/{name}"]["stored"] = renamed.name
+        d.STATE.write_text(json.dumps(state))
+        res = self.locate([str(self.vol)])
+        self.assertEqual(res["local"], [str(renamed)])
+        self.assertEqual(res["device"], [str(src)])
+
+
 # ---------- 本地录音库分组 ----------
 class LibraryTests(TempHome):
     def local(self, name, seconds, session=SESSION, **kw):

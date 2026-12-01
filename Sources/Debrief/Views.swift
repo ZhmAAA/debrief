@@ -407,6 +407,11 @@ struct RecordingRow: View {
                 ForEach(group.docs) { d in Button("打开\(d.name)") { model.open(d, of: group) } }
                 Divider()
             }
+            Button("在访达中显示本机文件") { model.revealLocal(group) }
+            if !model.recorderVolumes.isEmpty {
+                Button("在访达中显示设备上的文件") { model.revealOnDevice(group) }
+            }
+            Divider()
             Button("从列表移除") { model.hide(group) }
                 .disabled(model.phase == .running)
         }

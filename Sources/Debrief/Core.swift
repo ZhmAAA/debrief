@@ -171,6 +171,14 @@ struct AccountInfo: Codable {
     let error: String?
 }
 
+/// locate 子命令：一场录音在本机和设备上的文件
+struct Located: Codable {
+    let local: [String]?
+    let device: [String]?
+    let segments: Int?
+    let error: String?
+}
+
 /// doctor 子命令：这次处理要用到的工具和登录状态
 struct HealthItem: Codable, Identifiable, Hashable {
     let id: String
