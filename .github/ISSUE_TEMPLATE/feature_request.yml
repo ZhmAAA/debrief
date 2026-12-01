@@ -1,0 +1,23 @@
+name: 功能建议
+description: 想支持的设备、场景模板或者新功能
+labels: [enhancement]
+body:
+  - type: textarea
+    id: scene
+    attributes:
+      label: 使用场景
+      description: 你在什么情况下用 Debrief，现在哪一步不方便。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 希望怎么改
+      description: 期望的效果。如果是新的场景模板，可以附上你希望生成的文档结构。
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 录音设备（如果和设备有关）
+      placeholder: 例如 某款录音笔，插上 USB 后的卷名和文件命名

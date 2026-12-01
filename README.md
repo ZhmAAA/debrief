@@ -1,72 +1,154 @@
-<img src="design/logo.png" width="88" alt="Debrief 图标">
+<div align="center">
+
+<img src="design/logo.png" width="96" alt="Debrief 图标">
 
 # Debrief
 
-Debrief 是一个 macOS 菜单栏小工具：把录音麦克风插上电脑，录音会自动导入、转写，并整理成飞书文档。
+**插上麦克风，纪要自己进飞书。**
 
-*A macOS menu bar app that turns recordings from a clip-on recorder into Feishu (Lark) docs: plug in, transcribe, summarize.*
+macOS 菜单栏小工具：把录音麦克风插上电脑，录音自动导入、转写，按场景整理成飞书文档。
 
-<p>
-<img src="design/panel-light.png" width="260" alt="选择录音、场景和方式">
-<img src="design/panel-running.png" width="260" alt="处理进度">
-<img src="design/panel-finished.png" width="260" alt="完成后回到面板，新文档带蓝点">
-</p>
-<p>
-<img src="design/settings-usage.png" width="400" alt="设置：使用情况">
-<img src="design/template-editor.png" width="400" alt="编辑模板">
-</p>
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111?logo=apple&logoColor=white)](#依赖)
+[![Swift 5.9](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](Package.swift)
+[![Python 3.9 stdlib](https://img.shields.io/badge/Python-3.9%20stdlib-3776AB?logo=python&logoColor=white)](core/debrief.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+
+[English](#english) · [快速开始](#快速开始) · [更新日志](CHANGELOG.md)
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="design/panel-dark.png">
+  <img src="design/panel-light.png" width="300" alt="Debrief 面板：录音列表、四个场景、转写和整理方式">
+</picture>
+<img src="design/panel-running.png" width="300" alt="处理进度：合并、上传、转写、整理">
+
+</div>
+
+## 为什么做这个
+
+录完会，真正费时间的是后面几步：把文件从录音设备里导出来、上传转写、对着逐字稿写纪要、再贴进飞书。Debrief 把这几步收进菜单栏里的一个按钮：设备一插上，录音就进了本机；选好场景点一下，飞书文档就生成了。
 
 ## 它做什么
 
-- **自动导入**：插上设备后自动识别，把新录音拷到本机，已经导过的会跳过。
-- **合并片段**：同一次开机内、间隔不超过 10 分钟的片段，自动合并成一场录音。
-- **按场景出文档**：会议纪要、访谈记录、逐字稿整理、客户现场（需求清单）四个场景平级，可以多选，每个场景各生成一篇飞书文档。
-- **模板可改**：每个场景背后的提示词都能在设置里编辑（按 Markdown 写，边写边显示格式），也能新建自己的模板、用开关决定哪些出现在面板里。
-- **录音状态一目了然**：未处理的都列出来；最近 7 天已生成的置灰，旁边一键打开文档；刚生成还没打开过的带小蓝点；更早的收进「更早的录音」。
-- **从列表移除**：右键一场录音选“从列表移除”，以后插上设备也不会再导入；本地和设备上的文件都不删，几秒内可以撤销。
-- **使用情况**：设置里有 GitHub 风格的每日录音热力图、会议场数和时长、场景分布等统计。
+```mermaid
+flowchart LR
+    A["插上 Mic Mini 2S"] --> B["导入到本机<br/>合并片段"]
+    B --> C{"转写"}
+    C -->|"飞书妙记"| D["逐字稿"]
+    C -->|"本地 whisper.cpp"| D
+    D --> E{"整理"}
+    E -->|"Codex / 本地模型"| F["按场景生成飞书文档"]
+    E -->|"不整理"| F
+```
+
+- **自动导入**：插上设备后自动识别，把新录音拷到本机，已经导过的会跳过，导完就可以拔。
+- **合并片段**：同一次开机内、间隔不超过 10 分钟的片段，自动合并成一场录音（设备每 30 分钟自动切一个文件，中途停一下再录也会产生新文件，见[关于设备](#关于设备)）。
+- **四个场景，可以多选**：一段录音选几个场景，就各生成一篇飞书文档。
+
+  | 场景 | 生成什么 |
+  |---|---|
+  | 会议纪要 | 一句话结论、决策、待办（负责人、截止时间）、讨论要点、未决问题 |
+  | 访谈记录 | 受访者背景、核心观点（带原话）、痛点与需求、值得追问的问题 |
+  | 逐字稿整理 | 去掉口水词、按话题分段加小标题，不删观点 |
+  | 客户现场 | 需求清单表、逐条的痛点 / 期望 / 验收、待澄清问题、现场承诺 |
+
+- **模板可改**：每个场景背后的提示词都能在设置里编辑（按 Markdown 写，边写边显示格式），也能新建自己的模板，用开关决定哪些出现在面板里。
 - **转写可选**：飞书妙记（能区分说话人），或者本地的 whisper.cpp。
-- **整理可选**：Codex 命令行、本地模型（OpenAI 兼容接口），或者不整理、只出逐字稿。
+- **整理可选**：Codex 命令行、本地模型（OpenAI 兼容接口，例如 Ollama），或者不整理、只出逐字稿。
 - **换模板不重传**：逐字稿缓存在本地，换场景或模板重新生成时不会再上传音频。
-- **电量显示**：设备通过蓝牙连着这台 Mac 时，面板右上角显示电量。
-- **设备名自动识别**：面板标题显示识别到的设备名（蓝牙名优先，否则用 U 盘的介质名）。
+- **录音状态一目了然**：未处理的都列出来；最近 7 天已生成的置灰，旁边一键打开文档；刚生成还没打开的带小蓝点；更早的收进「更早的录音」。
+- **从列表移除**：右键一场录音选“从列表移除”，以后插上设备也不会再导入；本地和设备上的文件都不删，几秒内可以撤销。
+- **静音保护**：录音里没识别出说话内容时直接停下并提示，不会生成空文档。
+- **电量显示**：设备通过蓝牙连着这台 Mac 时，面板顶部显示电量。
+- **使用情况**：设置里有每日录音热力图、会议场数和时长、场景分布等统计。
 
-## 支持的设备
+<p align="center">
+<img src="design/panel-finished.png" width="280" alt="完成后：顶部提示刚生成的文档，可以全部打开">
+<img src="design/template-editor.png" width="420" alt="设置：编辑模板">
+</p>
+<p align="center"><img src="design/settings-usage.png" width="420" alt="设置：使用情况（截图为演示数据）"><br><sub>使用情况页（截图里是演示数据）</sub></p>
 
-目前只在 **DJI Mic Mini 2S** 的发射器上测试过。它插上 USB 后是一个 U 盘（介质名 `Mic Tx`），录音放在形如 `TX_MIC001_20261201_145657/` 的文件夹里，格式是 WAV，48 kHz / 24 bit / 单声道。其他设备没有测试过。
+## 快速开始
+
+**1. 装依赖**
+
+```bash
+xcode-select --install                  # Xcode 命令行工具（不需要完整的 Xcode）
+brew install ffmpeg                     # 合并、转码音频
+npm install -g @larksuite/cli           # 飞书 CLI：妙记转写、写飞书文档
+lark-cli auth login                     # 用自己的飞书账号登录
+```
+
+可选：
+
+- 用 Codex 整理：安装 Codex 命令行，再运行 `codex login` 登录。
+- 本地转写：`brew install whisper-cpp`，另需下载一个 ggml 模型文件，在设置里填它的路径。
+
+**2. 构建并安装**
+
+```bash
+git clone https://github.com/ZhmAAA/debrief.git
+cd debrief
+./build.sh --install    # 编译、打包，安装到 ~/Applications/Debrief.app 并启动
+```
+
+**3. 使用**
+
+1. 菜单栏出现图标后，插上设备，新录音会自动导入到 `~/Debrief/recordings/`。
+2. 点开面板，勾选录音，选择场景、转写和整理方式，点“生成飞书文档”。
+3. 处理时可以关掉面板，完成后会收到系统通知。回到面板，刚生成的录音带蓝点，顶部可以“全部打开”。
+
+面板底部的“设置”有三页：**使用情况**；**模板**（开关、编辑、新建）；**服务**（飞书账号和文件夹、Codex 模型和推理强度、本地录音库、清理设备、登录时启动、本地模型）。
 
 ## 依赖
 
 | 用途 | 需要 |
 |---|---|
-| 运行和构建 | macOS 14 或更高；Xcode 命令行工具（Swift 5.9+，不需要完整的 Xcode） |
+| 运行和构建 | macOS 14 或更高（macOS 26 上面板使用 Liquid Glass 材质）；Xcode 命令行工具，Swift 5.9+ |
 | 核心流程 | 系统自带的 `python3`（只用标准库）、`ffmpeg` |
-| 飞书妙记转写、写入飞书文档 | 飞书命令行工具 `lark-cli`，并且已经用自己的账号登录 |
-| 用 Codex 整理（可选） | `codex` 命令行，并且已经登录 |
+| 飞书妙记转写、写入飞书文档 | [飞书 CLI](https://www.npmjs.com/package/@larksuite/cli) `lark-cli`，并且已经登录 |
+| 用 Codex 整理（可选） | `codex` 命令行，并且已经登录；模型在设置里选，能用哪些取决于你的 Codex 账号 |
 | 本地转写（可选） | `whisper-cli`（whisper.cpp）和一个 ggml 模型文件 |
 | 本地模型整理（可选） | 一个 OpenAI 兼容的本地服务，例如 Ollama |
 
-## 构建与安装
+## 关于设备
 
-```bash
-./build.sh            # 生成 build/Debrief.app
-./build.sh --install  # 安装到 ~/Applications 并启动
-```
+目前只在 **DJI Mic Mini 2S** 的发射器上测试过，其他设备没有测试。
 
-第一次构建会用 `tools/make_icon.swift` 生成 App 图标。
+- **怎么连**：用磁吸充电线把发射器接到电脑，或者把发射器放进“双发一收”充电盒再用数据线连电脑。手机接收器配的小充电盒不能导出录音。连上后它是一个 U 盘（介质名 `Mic Tx`）。
+- **发射器电源键**：长按 2 秒开关机；**单击开始或停止内录**；双击开关降噪。没有“暂停”，每次停止再开始都会生成一个新文件。
+- **文件**：WAV，48 kHz / 24 bit / 单声道，放在形如 `TX_MIC001_20261201_145657/` 的文件夹里，单机内录每 30 分钟自动切一个文件。Debrief 会把这些片段合并回一场。
+- **原始文件和处理后文件**：大疆 Mimo App 里可以选内录存原始文件（`_orig`）还是处理后文件（`_edit`）。降噪等处理只体现在处理后文件里。两种 Debrief 都能识别，同一段同时有两份时用原始文件。
+- **密码保护**：发射器开了密码保护时电脑读不到文件，需要先在 Mimo 里解锁。
 
-## 使用
+## 隐私
 
-1. 启动后菜单栏会出现图标。
-2. 插上设备，新录音自动导入到 `~/Debrief/recordings/`，导入完成后可以拔出。
-3. 点开面板，勾选录音，选择场景、转写方式和整理方式，点“生成飞书文档”。
-4. 处理过程中可以关闭面板，完成后会收到系统通知。回到面板，刚生成的录音带蓝点，顶部可以“全部打开”。
+- 选择飞书妙记转写时，音频会上传到你自己的飞书云盘并生成妙记。
+- 选择 Codex 整理时，逐字稿会发送给 Codex。
+- 转写和整理都选本地时，录音和文字都不离开这台电脑，只有最后写飞书文档这一步会联网。
+- 录音和处理记录都保存在本机的 `~/Debrief/`，Debrief 本身不收集任何数据。
 
-面板底部的“设置…”有三页：使用情况；模板（开关、编辑、新建）；服务（飞书账号和文件夹、Codex 模型、本地录音库、清理设备、开机启动、本地模型）。
+## 常见问题
+
+**插上设备没反应**
+确认插的是发射器（不是接收器），并且是用磁吸线或双发一收充电盒连的；发射器开了密码保护时要先在 Mimo 里解锁。设备在访达里出现为 `NO NAME` 时，Debrief 会按设备名识别，不依赖这个卷名。
+
+**提示飞书没登录或者令牌过期**
+在终端运行 `lark-cli auth login` 重新登录。设置 → 服务里能看到当前登录的飞书账号。
+
+**Codex 整理失败，提示模型不可用**
+在设置 → 服务里换一个你的 Codex 账号能用的模型。Debrief 不使用 Codex 的全局默认模型，以免账号不支持时直接失败。
+
+**提示“没有识别到说话内容”**
+录音可能是静音，或者离麦克风太远。这种情况下 Debrief 会停下，不会生成空文档。
+
+**没收到完成通知**
+到 系统设置 → 通知 → Debrief 里打开通知。
 
 ## 命令行
 
-菜单栏 App 只是外壳，整条流程在 `core/debrief.py` 里，可以单独运行：
+菜单栏 App 只是外壳，整条流程在 `core/debrief.py` 里，可以在终端单独运行，所有输出都是 JSON：
 
 ```bash
 python3 core/debrief.py import --volume "/Volumes/NO NAME"
@@ -77,12 +159,8 @@ python3 core/debrief.py stats          # 使用情况统计
 python3 core/debrief.py account        # 飞书 CLI 当前账号
 ```
 
-- 所有输出都是 JSON；`run` 会逐行输出进度事件。
-- 加 `--no-publish` 只在本地生成 `doc.md`，不写入飞书。
-
-## 数据目录
-
-默认在 `~/Debrief/`，可以用环境变量 `DEBRIEF_HOME` 改到别处。
+- `run` 会逐行输出进度事件；加 `--no-publish` 只在本地生成 `doc.md`，不写入飞书。
+- 数据默认在 `~/Debrief/`，可以用环境变量 `DEBRIEF_HOME` 改到别处：
 
 ```
 ~/Debrief/
@@ -93,7 +171,7 @@ python3 core/debrief.py account        # 飞书 CLI 当前账号
 
 ## 自定义模板
 
-最方便的是在设置的“模板”页里新建或编辑。模板也就是 `~/Debrief/templates/` 里的一个 Markdown 文件，开头写模板信息，正文写给 AI 的要求：
+最方便的是在设置的“模板”页里新建或编辑。模板就是 `~/Debrief/templates/` 里的一个 Markdown 文件，开头写模板信息，正文写给 AI 的要求：
 
 ```markdown
 ---
@@ -108,39 +186,58 @@ doc_title: "{date} 周会｜{topic}"
 
 `name` 和 `desc` 显示在面板的场景里，`icon` 是 SF Symbols 的名字。和内置模板同 id 的文件会覆盖内置版本（设置里显示“已修改”，可以恢复默认）。
 
-## 隐私
-
-- 选择飞书妙记转写时，音频会上传到你自己的飞书云盘并生成妙记。
-- 选择 Codex 整理时，逐字稿会发送给 Codex。
-- 转写和整理都选本地时，录音和文字都不离开这台电脑；只有最后写飞书文档这一步会联网。
-
 ## 开发
 
 ```
-Sources/Debrief/     SwiftUI 菜单栏 App（面板、设置三页、模板编辑器、设备识别、电量、通知）
-core/debrief.py      导入、合并、转写、整理、写入飞书的整条流程
-core/templates/      内置模板
-tools/make_icon.swift 生成 App 图标
-build.sh             打包、签名、安装
-design/              图标和界面效果图
+Sources/Debrief/       SwiftUI 菜单栏 App（面板、设置三页、模板编辑器、设备识别、电量、通知）
+core/debrief.py        导入、合并、转写、整理、写入飞书的整条流程
+core/templates/        内置模板
+tools/make_icon.swift  生成 App 图标（第一次构建时自动运行）
+build.sh               打包、签名、安装
+design/                图标和界面效果图
 ```
 
-两个调试参数，直接运行 App 包里的可执行文件时可用：
+<details>
+<summary>调试参数和构建说明</summary>
 
-- `--snapshot <目录>`：把各个界面状态渲染成 PNG，不需要屏幕录制权限。
+直接运行 App 包里的可执行文件时可用：
+
+- `--snapshot <目录>`：把各个界面状态渲染成 PNG，不需要屏幕录制权限；加 `--real` 只按当前真实数据渲染。
 - `--autorun`：不点界面，按当前设置把流程跑一遍，进度打印到终端。可以加 `--all`（处理全部录音）和 `--no-publish`（不写飞书）。
 
 只装了命令行工具、没装完整 Xcode 时，当前 macOS SDK 里 SwiftUI 的 `@State` 需要一个缺失的宏插件，所以代码里统一用 `@StateObject` 代替。
 
-## 状态
+`build.sh` 用临时签名（ad-hoc）签名，App 只适合在自己构建的这台 Mac 上运行。
 
-早期版本（0.4.0），个人自用的工具。
+</details>
 
-从旧名字 Mini2S 升级时：新版首次启动会把 `~/Mini2S` 改名为 `~/Debrief`，并拷贝原来的设置。系统通知需要重新允许一次；如果之前开了“登录时自动启动”，需要在设置里重新打开。
+## 状态与计划
 
-- 只在一台设备上测试过。
-- “本地模型整理”这条路还没有充分测试。
+早期版本（0.4.0），个人自用的工具，只在一台设备上测试过；“本地模型整理”这条路还没有充分测试。
+
+接下来考虑：
+
+- 客户现场场景提取出的需求，确认后一键建成任务（Multica）。
+- 支持更多录音设备。
+- 提供构建好的安装包。
+
+问题和建议欢迎提 [Issue](https://github.com/ZhmAAA/debrief/issues)。
 
 ## 许可证
 
 [MIT](LICENSE)
+
+---
+
+<a id="english"></a>
+
+## English
+
+**Debrief** is a macOS menu bar app for people who record meetings with a clip-on wireless mic. Plug the transmitter into your Mac and Debrief imports the new recordings, merges the segments of each session, transcribes them (Feishu/Lark Minutes, or local whisper.cpp), organizes the transcript with Codex or a local model, and writes the result as Feishu (Lark) docs.
+
+- Four built-in scenarios, pick any combination per recording: meeting notes, interview notes, cleaned-up transcript, and customer-site requirements. Each one becomes its own doc.
+- Every scenario is a Markdown prompt template you can edit or add to in Settings.
+- Transcripts are cached locally, so switching templates never re-uploads audio.
+- Choose local transcription and a local model, and audio and text never leave your Mac; only the final doc is written to Feishu.
+
+Tested only with the **DJI Mic Mini 2S** transmitter so far. Requires macOS 14+, the Xcode Command Line Tools, `ffmpeg`, and the Feishu CLI (`@larksuite/cli`). Build with `./build.sh --install`. The UI and docs are in Chinese. MIT licensed.

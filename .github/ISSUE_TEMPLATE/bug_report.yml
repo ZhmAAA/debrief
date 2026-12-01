@@ -1,0 +1,45 @@
+name: 问题反馈
+description: 哪里不对、报错或者结果不符合预期
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了什么操作，看到了什么，原本期望看到什么。截图很有帮助。
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: 出问题的环节
+      options:
+        - 识别设备 / 导入录音
+        - 转写（飞书妙记）
+        - 转写（本地 whisper）
+        - 整理（Codex）
+        - 整理（本地模型）
+        - 写入飞书文档
+        - 界面 / 设置
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: 错误信息
+      description: 面板里显示的错误原文；如果在终端运行过 `core/debrief.py`，贴上相关输出。请先去掉飞书链接、令牌等私人信息。
+      render: text
+  - type: input
+    id: device
+    attributes:
+      label: 录音设备
+      placeholder: 例如 DJI Mic Mini 2S 发射器
+  - type: input
+    id: versions
+    attributes:
+      label: 版本
+      description: Debrief 版本（设置里或 CHANGELOG 可查）和 macOS 版本
+      placeholder: 例如 Debrief 0.4.0，macOS 26.1
+    validations:
+      required: true
