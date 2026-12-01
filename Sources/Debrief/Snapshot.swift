@@ -132,7 +132,10 @@ enum Snapshot {
                 .background(VisualEffect().clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
                 .padding(24)
-                .background(dark ? Color(white: 0.12) : Color(white: 0.86)))
+                .background(LinearGradient(colors: dark
+                    ? [Color(red: 0.09, green: 0.13, blue: 0.20), Color(red: 0.26, green: 0.20, blue: 0.29)]
+                    : [Color(red: 0.56, green: 0.70, blue: 0.83), Color(red: 0.89, green: 0.82, blue: 0.76)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)))
             : AnyView(view.background(Color(nsColor: .windowBackgroundColor)))
         let host = NSHostingView(rootView: content)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -153,13 +156,18 @@ enum Snapshot {
 }
 
 private struct VisualEffect: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
+    func makeNSView(context: Context) -> NSView {
+        if #available(macOS 26, *) {
+            let g = NSGlassEffectView()
+            g.cornerRadius = 12
+            return g
+        }
         let v = NSVisualEffectView()
         v.material = .popover
         v.state = .active
         return v
     }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 private struct MenuBarIconPreview: View {

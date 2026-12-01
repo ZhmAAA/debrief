@@ -9,7 +9,8 @@ struct DebriefApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
+        // 截图、自动跑流程这类调试运行不放菜单栏图标，免得和正在用的那份并排出现两个
+        MenuBarExtra(isInserted: .constant(!AppModel.isHeadless)) {
             PanelView(model: model)
         } label: {
             Image(nsImage: MenuBarIcon.image(dimmed: model.device == .disconnected,

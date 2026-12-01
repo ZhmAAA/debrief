@@ -31,8 +31,7 @@ struct PanelView: View {
 
 struct MenuDivider: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1)
-            .padding(.horizontal, 8).padding(.vertical, 5)
+        Divider().padding(.horizontal, 8).padding(.vertical, 5)
     }
 }
 
@@ -66,9 +65,25 @@ struct MenuRow<Content: View>: View {
         }
         .buttonStyle(.plain)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(hover.on ? Color.primary.opacity(0.08) : .clear))
+            .fill(hover.on ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear)))
         .onHover { hover.on = $0 }
     }
+}
+
+/// macOS 26 起用系统的 Liquid Glass 按钮，老系统退回到标准样式
+struct NativeButton: ViewModifier {
+    var prominent = false
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            if prominent { content.buttonStyle(.glassProminent) } else { content.buttonStyle(.glass) }
+        } else {
+            if prominent { content.buttonStyle(.borderedProminent) } else { content.buttonStyle(.bordered) }
+        }
+    }
+}
+
+extension View {
+    func nativeButton(prominent: Bool = false) -> some View { modifier(NativeButton(prominent: prominent)) }
 }
 
 enum CircleStyle { case selected, normal, done, failed }
@@ -90,28 +105,28 @@ struct CircleIcon: View {
             }
             .frame(width: 26, height: 26)
             if dot {
-                Circle().fill(Color.accentColor).frame(width: 9, height: 9)
-                    .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2).padding(-2))
-                    .offset(x: 3, y: -3)
+                Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                    .shadow(color: .black.opacity(0.15), radius: 1, y: 0.5)
+                    .offset(x: 3, y: -2)
             }
         }
     }
 
-    private var background: Color {
+    private var background: AnyShapeStyle {
         switch style {
-        case .selected: return .accentColor
-        case .normal: return Color.primary.opacity(0.08)
-        case .done: return dot ? Color.primary.opacity(0.08) : Color.primary.opacity(0.05)
-        case .failed: return Color.orange.opacity(0.16)
+        case .selected: return AnyShapeStyle(Color.accentColor)
+        case .normal: return AnyShapeStyle(.quaternary)
+        case .done: return dot ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.quinary)
+        case .failed: return AnyShapeStyle(Color.orange.opacity(0.2))
         }
     }
 
-    private var foreground: Color {
+    private var foreground: AnyShapeStyle {
         switch style {
-        case .selected: return .white
-        case .normal: return .primary.opacity(0.8)
-        case .done: return dot ? .primary.opacity(0.8) : .secondary
-        case .failed: return Color(nsColor: .systemOrange)
+        case .selected: return AnyShapeStyle(Color.white)
+        case .normal: return AnyShapeStyle(.primary)
+        case .done: return dot ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary)
+        case .failed: return AnyShapeStyle(Color.orange)
         }
     }
 }
@@ -191,21 +206,18 @@ struct IdleSection: View {
                     .font(.system(size: 12))
                     .padding(.horizontal, 9)
                     .frame(height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.05)))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                    .background(.quinary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .padding(.horizontal, 8).padding(.top, 4)
             }
             Button(action: model.startRun) {
                 Text(model.buttonTitle)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity).frame(height: 34)
-                    .background(Capsule().fill(Color.accentColor))
-                    .opacity(model.canStart ? 1 : 0.45)
-                    .contentShape(Capsule())
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain)
+            .nativeButton(prominent: true)
+            .tint(.accentColor)
+            .controlSize(.large)
+            .buttonBorderShape(.capsule)
             .disabled(!model.canStart)
             .keyboardShortcut(.defaultAction)
             .padding(.horizontal, 8).padding(.top, 10)
@@ -226,7 +238,7 @@ struct NewDocsBanner: View {
                 .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.accentColor)
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.1)))
+        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
     }
 }
@@ -280,7 +292,7 @@ struct RecordingRow: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.title).font(.system(size: 13))
                         Text(group.subtitle).font(.system(size: 11)).lineLimit(1)
-                            .foregroundStyle(group.isFailed ? Color(nsColor: .systemOrange) : (seen ? .secondary : .secondary))
+                            .foregroundStyle(group.isFailed ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
                     }
                     .foregroundStyle(seen ? .secondary : .primary)
                 }
@@ -357,7 +369,7 @@ struct OptionMenuRow: View {
 struct EmptyState: View {
     var body: some View {
         VStack(spacing: 6) {
-            LogoGlyph().fill(Color.secondary.opacity(0.7)).frame(width: 46, height: 32)
+            LogoGlyph().fill(.tertiary).frame(width: 46, height: 32)
             Text("插上录音设备").font(.system(size: 13, weight: .semibold)).padding(.top, 6)
             Text("录音会自动导入到这台 Mac，然后在这里选场景、生成飞书文档。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -388,7 +400,7 @@ struct ProgressSection: View {
             }
             ProgressView(value: model.progress)
                 .progressViewStyle(.linear)
-                .tint(model.phase == .failed ? Color(nsColor: .systemOrange) : .accentColor)
+                .tint(model.phase == .failed ? Color.orange : .accentColor)
                 .padding(.horizontal, 8).padding(.top, 3).padding(.bottom, 6)
             ForEach(model.stages) { s in
                 HStack(spacing: 9) {
@@ -402,13 +414,13 @@ struct ProgressSection: View {
                 .padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 4)
             }
             if model.phase == .failed {
-                Text(model.errorText).font(.system(size: 11)).foregroundStyle(Color(nsColor: .systemRed))
+                Text(model.errorText).font(.system(size: 11)).foregroundStyle(.red)
                     .lineLimit(5).textSelection(.enabled)
                     .padding(.horizontal, 8).padding(.top, 6)
                 HStack(spacing: 8) {
                     Spacer()
-                    Button("返回", action: model.dismissFailure).controlSize(.regular)
-                    Button("重试", action: model.retry).buttonStyle(.borderedProminent).controlSize(.regular)
+                    Button("返回", action: model.dismissFailure).nativeButton()
+                    Button("重试", action: model.retry).nativeButton(prominent: true).tint(.accentColor)
                 }
                 .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
             } else {
@@ -420,7 +432,7 @@ struct ProgressSection: View {
                 HStack {
                     Text("可以关掉面板，完成后会通知你。").font(.system(size: 11)).foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消", action: model.cancel).controlSize(.small)
+                    Button("取消", action: model.cancel).nativeButton().controlSize(.small)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 4)
             }
@@ -432,11 +444,11 @@ struct StageIcon: View {
     let status: StageStatus
     var body: some View {
         switch status {
-        case .pending: Circle().strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1.5).padding(3.5)
+        case .pending: Circle().strokeBorder(.tertiary, lineWidth: 1.5).padding(3.5)
         case .running: ProgressView().controlSize(.small).scaleEffect(0.7)
         case .done: Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.accentColor)
         case .skipped: Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.accentColor.opacity(0.5))
-        case .failed: Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color(nsColor: .systemRed))
+        case .failed: Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.red)
         }
     }
 }
@@ -456,7 +468,7 @@ struct FooterRows: View {
             }
             .buttonStyle(.plain)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hoverSettings.on ? Color.primary.opacity(0.08) : .clear))
+                .fill(hoverSettings.on ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear)))
             .onHover { hoverSettings.on = $0 }
             .simultaneousGesture(TapGesture().onEnded { NSApp.activate(ignoringOtherApps: true) })
             .keyboardShortcut(",", modifiers: .command)
@@ -468,7 +480,7 @@ struct FooterRows: View {
             }
             .buttonStyle(.plain)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hoverQuit.on ? Color.primary.opacity(0.08) : .clear))
+                .fill(hoverQuit.on ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear)))
             .onHover { hoverQuit.on = $0 }
             .keyboardShortcut("q", modifiers: .command)
         }

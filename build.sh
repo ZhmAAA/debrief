@@ -53,6 +53,9 @@ if [ "${1:-}" = "--install" ]; then
   rm -rf "$HOME/Applications/Mini2S.app"
   mkdir -p "$HOME/Applications"
   cp -R "$APP" "$HOME/Applications/"
+  # 删掉构建目录里的这份，免得系统把它也当成一个 App（聚焦搜索、打开方式里出现两个）
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/$APP" 2>/dev/null || true
+  rm -rf "$APP"
   open "$HOME/Applications/Debrief.app"
   echo "已安装并启动：~/Applications/Debrief.app"
 fi

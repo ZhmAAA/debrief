@@ -105,11 +105,23 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: 启动
 
+    /// 调试运行（截图 / 自动跑流程），不显示菜单栏图标、不弹通知
+    static var isHeadless: Bool {
+        CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--autorun")
+    }
+
     func start() {
+        // 只保留一份：已经有一个在跑时，新开的这个直接退出（调试运行除外）
+        if !Self.isHeadless, let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id)
+               .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+            return
+        }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didMountNotification, object: nil)
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didUnmountNotification, object: nil)
-        if canNotify, Snapshot.directory == nil {
+        if canNotify, !Self.isHeadless {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
             center.requestAuthorization(options: [.alert, .sound]) { _, _ in }

@@ -114,10 +114,7 @@ struct UsageView: View {
 
 struct CardBackground: View {
     var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quinary)
     }
 }
 
@@ -157,13 +154,14 @@ struct Heatmap: View {
     private let cell: CGFloat = 11
     private let gap: CGFloat = 3
 
-    static func color(_ level: Int) -> Color {
+    /// 跟随系统强调色的深浅四档，空白格用系统层级填充
+    static func color(_ level: Int) -> AnyShapeStyle {
         switch level {
-        case 1: return Color(red: 0.74, green: 0.85, blue: 0.98)
-        case 2: return Color(red: 0.45, green: 0.69, blue: 0.96)
-        case 3: return Color(red: 0.17, green: 0.52, blue: 0.93)
-        case 4: return Color(red: 0.04, green: 0.31, blue: 0.66)
-        default: return Color.primary.opacity(0.07)
+        case 1: return AnyShapeStyle(Color.accentColor.opacity(0.3))
+        case 2: return AnyShapeStyle(Color.accentColor.opacity(0.55))
+        case 3: return AnyShapeStyle(Color.accentColor.opacity(0.8))
+        case 4: return AnyShapeStyle(Color.accentColor)
+        default: return AnyShapeStyle(.quaternary)
         }
     }
 
@@ -221,7 +219,7 @@ struct Heatmap: View {
                             ForEach(0..<7, id: \.self) { d in
                                 let (day, future) = columns[w][d]
                                 RoundedRectangle(cornerRadius: 2.5)
-                                    .fill(future ? Color.clear : Self.color(Self.level(perDay[f.string(from: day)] ?? 0)))
+                                    .fill(future ? AnyShapeStyle(Color.clear) : Self.color(Self.level(perDay[f.string(from: day)] ?? 0)))
                                     .frame(width: cell, height: cell)
                                     .help(future ? "" : "\(f.string(from: day))：\(Int((perDay[f.string(from: day)] ?? 0).rounded())) 分钟")
                             }
@@ -237,10 +235,7 @@ struct Heatmap: View {
 
 struct SceneCard: View {
     let scenes: [SceneCount]
-    private static let palette: [Color] = [
-        Color(red: 0.04, green: 0.39, blue: 0.90), Color(nsColor: .systemOrange),
-        Color(red: 0.39, green: 0.71, blue: 0.96), Color(nsColor: .systemGray), Color(nsColor: .systemTeal),
-    ]
+    private static let palette: [Color] = [.blue, .orange, .teal, .gray, .purple]
 
     var body: some View {
         let total = max(1, scenes.reduce(0) { $0 + $1.count })
@@ -318,7 +313,7 @@ struct TemplateRow: View {
             Button { model.edit(template) } label: {
                 Image(systemName: "pencil").font(.system(size: 11, weight: .medium))
                     .frame(width: 22, height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.07)))
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
             .opacity(hover.on ? 1 : 0)
@@ -351,7 +346,8 @@ struct Tag: View {
     var body: some View {
         Text(text).font(.system(size: 11))
             .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 4).fill(accent ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06)))
+            .background(accent ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.quaternary),
+                        in: RoundedRectangle(cornerRadius: 4))
             .foregroundStyle(accent ? Color.accentColor : .secondary)
     }
 }
@@ -383,7 +379,7 @@ struct TemplateEditorView: View {
                 .frame(height: 340)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+                    .strokeBorder(.separator, lineWidth: 1))
 
             HStack {
                 if editor.draft.builtin {
@@ -396,6 +392,7 @@ struct TemplateEditorView: View {
                 Button("取消") { model.editing = nil }.keyboardShortcut(.cancelAction)
                 Button("保存") { Task { await model.save(editor.draft) } }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                     .disabled(editor.draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
@@ -482,7 +479,7 @@ struct AccountBadge: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Text(model.account?.name ?? (model.account == nil ? "读取中…" : "未登录"))
                 HStack(spacing: 4) {
-                    Circle().fill(ok ? Color(nsColor: .systemGreen) : Color(nsColor: .systemOrange)).frame(width: 6, height: 6)
+                    Circle().fill(ok ? Color.green : Color.orange).frame(width: 6, height: 6)
                     Text(ok ? "来自飞书 CLI · 已登录" : (model.account == nil ? "来自飞书 CLI" : "飞书 CLI 需要重新登录"))
                 }
                 .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -497,7 +494,7 @@ struct AccountBadge: View {
         if let img = model.avatar {
             Image(nsImage: img).resizable().scaledToFill().frame(width: 28, height: 28).clipShape(Circle())
         } else {
-            Circle().fill(Color.secondary.opacity(0.4)).frame(width: 28, height: 28)
+            Circle().fill(.tertiary).frame(width: 28, height: 28)
                 .overlay(Text(String(model.account?.name?.prefix(1) ?? "")).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white))
         }
     }
