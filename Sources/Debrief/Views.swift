@@ -1,466 +1,428 @@
-import ServiceManagement
 import SwiftUI
 
-// MARK: - 菜单栏面板
+// 菜单栏面板：照 macOS 自带的 Wi‑Fi / 蓝牙菜单的样式——系统字体、圆形图标表示选中、细分隔线。
 
 struct PanelView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HeaderView(model: model)
-            Group {
-                switch model.phase {
-                case .idle: IdleView(model: model)
-                case .running, .failed: ProgressSection(model: model)
-                case .finished: ResultSection(model: model)
+            MenuDivider()
+            switch model.phase {
+            case .running, .failed:
+                ProgressSection(model: model)
+            case .idle:
+                if model.device == .disconnected {
+                    EmptyState()
+                } else {
+                    IdleSection(model: model)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 14)
+            MenuDivider()
+            FooterRows()
         }
-        .frame(width: 360)
-        .background(Theme.panel)
+        .padding(6)
+        .frame(width: 320)
     }
 }
 
-// ① 识别
-struct HeaderView: View {
-    @ObservedObject var model: AppModel
+// MARK: - 通用小部件
+
+struct MenuDivider: View {
+    var body: some View {
+        Rectangle().fill(Color.primary.opacity(0.1)).frame(height: 1)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+    }
+}
+
+struct SectionHeader: View {
+    let title: String
+    var trailing: String?
+    var body: some View {
+        HStack {
+            Text(title).fontWeight(.semibold)
+            Spacer()
+            if let trailing { Text(trailing) }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 3)
+    }
+}
+
+/// 一行可点的菜单项，悬停时有浅色底
+struct MenuRow<Content: View>: View {
+    var action: () -> Void
+    @ViewBuilder var content: Content
+    @StateObject private var hover = Flag()
 
     var body: some View {
-        HStack(spacing: 11) {
-            LogoBadge(size: 34, active: model.device != .disconnected)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Mini 2S").font(.system(size: 14, weight: .semibold))
-                HStack(spacing: 5) {
-                    if model.device == .importing {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Circle().fill(connected ? Theme.success : Color.secondary.opacity(0.5))
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(statusText).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 4)
-            BatteryBadge(showPlaceholder: connected)
-            SettingsLink { IconButtonLabel(systemName: "gearshape") }
-                .buttonStyle(.plain)
-                .simultaneousGesture(TapGesture().onEnded { NSApp.activate(ignoringOtherApps: true) })
-                .help("设置")
+        Button(action: action) {
+            content
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 14)
-        .padding(.bottom, 12)
+        .buttonStyle(.plain)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(hover.on ? Color.primary.opacity(0.08) : .clear))
+        .onHover { hover.on = $0 }
+    }
+}
+
+enum CircleStyle { case selected, normal, done, failed }
+
+/// 左侧圆形图标：选中是系统蓝，已生成是灰色对勾，失败是橙色感叹号；dot 为新生成未打开的蓝点
+struct CircleIcon: View {
+    let symbol: String
+    var style: CircleStyle = .normal
+    var dot = false
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ZStack {
+                Circle().fill(background)
+                Image(systemName: style == .done ? "checkmark" : (style == .failed ? "exclamationmark" : symbol))
+                    .font(.system(size: style == .done || style == .failed ? 12 : 12.5,
+                                  weight: style == .done || style == .failed ? .bold : .medium))
+                    .foregroundStyle(foreground)
+            }
+            .frame(width: 26, height: 26)
+            if dot {
+                Circle().fill(Color.accentColor).frame(width: 9, height: 9)
+                    .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2).padding(-2))
+                    .offset(x: 3, y: -3)
+            }
+        }
     }
 
-    private var connected: Bool { model.device != .disconnected }
+    private var background: Color {
+        switch style {
+        case .selected: return .accentColor
+        case .normal: return Color.primary.opacity(0.08)
+        case .done: return dot ? Color.primary.opacity(0.08) : Color.primary.opacity(0.05)
+        case .failed: return Color.orange.opacity(0.16)
+        }
+    }
 
-    private var statusText: String {
+    private var foreground: Color {
+        switch style {
+        case .selected: return .white
+        case .normal: return .primary.opacity(0.8)
+        case .done: return dot ? .primary.opacity(0.8) : .secondary
+        case .failed: return Color(nsColor: .systemOrange)
+        }
+    }
+}
+
+// MARK: - 顶部：设备
+
+struct HeaderView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject private var battery = BatteryMonitor.shared
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .bold))
+                HStack(spacing: 4) {
+                    if model.device == .importing { ProgressView().controlSize(.mini) }
+                    Text(status).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if model.device != .disconnected { BatteryBadge() }
+        }
+        .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 1)
+    }
+
+    private var title: String {
+        guard model.device != .disconnected else { return "Debrief" }
+        if let bt = battery.deviceName, !bt.isEmpty {
+            return bt.replacingOccurrences(of: #"\s+(TX|RX)?-?\d{4,}$"#, with: "", options: .regularExpression)
+        }
+        return model.deviceName.isEmpty ? "录音设备" : model.deviceName
+    }
+
+    private var status: String {
         switch model.device {
-        case .disconnected: return "未连接"
-        case .importing: return "正在导入…"
+        case .disconnected: return "未连接录音设备"
+        case .importing: return "正在导入录音…"
         case let .connected(new, total):
-            if new > 0 { return "新导入 \(new) 段 · 可以拔出" }
-            return total > 0 ? "已连接 · 录音已同步" : "已连接 · 设备里没有录音"
+            if new > 0 { return "已连接 · 新导入 \(new) 段录音，可以拔出" }
+            return total > 0 ? "已连接 · 录音已同步，可以拔出" : "已连接 · 设备里没有录音"
         }
     }
 }
 
 // MARK: - 待处理
 
-struct IdleView: View {
+struct IdleSection: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        if model.groups.isEmpty {
-            EmptyState()
-        } else {
-            VStack(alignment: .leading, spacing: 14) {
-                // ② 处理片段
-                VStack(alignment: .leading, spacing: 6) {
-                    SectionLabel("录音", trailing: model.groups.count > 1 ? "已选 \(model.selected.count)" : nil)
-                    RecordingList(model: model)
-                }
-                // ③ 选择场景与方式  ④ 模板
-                VStack(alignment: .leading, spacing: 6) {
-                    SectionLabel("场景", trailing: "可多选")
-                    HStack(spacing: 8) {
-                        ForEach(Scenario.all) { s in ScenarioTile(model: model, scenario: s) }
+        VStack(alignment: .leading, spacing: 0) {
+            if model.newDocCount > 0 { NewDocsBanner(model: model) }
+            RecordingsList(model: model)
+            MenuDivider()
+            SectionHeader(title: "场景", trailing: "可多选")
+            ForEach(model.enabledTemplates) { t in
+                MenuRow(action: { model.toggleScene(t.id) }) {
+                    HStack(spacing: 9) {
+                        CircleIcon(symbol: t.icon, style: model.scenes.contains(t.id) ? .selected : .normal)
+                        Text(t.name).font(.system(size: 13))
+                        Spacer(minLength: 6)
+                        Text(t.desc).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .opacity(model.engine == "none" ? 0.45 : 1)
-                    .disabled(model.engine == "none")
-                    MethodCard(model: model)
-                    if model.engine != "none" { NoteField(text: $model.note) }
                 }
-                VStack(spacing: 7) {
-                    Button(action: model.startRun) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold))
-                            Text(buttonTitle)
-                        }
-                    }
-                    .buttonStyle(PrimaryButtonStyle(enabled: model.canStart))
-                    .disabled(!model.canStart)
-                    .keyboardShortcut(.defaultAction)
-                    Text(hint).font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                }
+                .padding(.vertical, -1)
+                .opacity(model.engine == "none" ? 0.4 : 1)
+                .disabled(model.engine == "none")
             }
+            MenuDivider()
+            OptionMenuRow(title: "转写", value: $model.asr,
+                          options: [("feishu", "飞书妙记"), ("local", "本地")])
+            OptionMenuRow(title: "整理", value: $model.engine,
+                          options: [("codex", "Codex"), ("local", "本地模型"), ("none", "不整理")])
+            if model.engine != "none" {
+                TextField("补充说明（可选），如：重点关注价格", text: $model.note)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                    .padding(.horizontal, 8).padding(.top, 4)
+            }
+            Button(action: model.startRun) {
+                Text(model.buttonTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 34)
+                    .background(Capsule().fill(Color.accentColor))
+                    .opacity(model.canStart ? 1 : 0.45)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.canStart)
+            .keyboardShortcut(.defaultAction)
+            .padding(.horizontal, 8).padding(.top, 10)
+            Text(model.hint).font(.system(size: 11)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).padding(.top, 7).padding(.bottom, 3)
         }
-    }
-
-    private var buttonTitle: String {
-        if model.selected.isEmpty { return "先选一段录音" }
-        if model.docsPerRecording == 0 { return "先选一个场景" }
-        if model.engine == "none" { return model.docCount > 1 ? "生成 \(model.docCount) 篇逐字稿" : "生成逐字稿文档" }
-        return model.docCount > 1 ? "生成 \(model.docCount) 篇飞书文档" : "生成飞书文档"
-    }
-
-    private var hint: String {
-        var parts = [model.asr == "feishu" ? "音频上传到飞书妙记" : "音频不出本机"]
-        if model.engine == "codex" { parts.append("逐字稿交给 Codex 整理") }
-        if model.engine == "local" { parts.append("本地模型整理") }
-        return parts.joined(separator: " · ")
     }
 }
 
-struct SectionLabel: View {
-    let text: String
-    var trailing: String?
-    init(_ text: String, trailing: String? = nil) { self.text = text; self.trailing = trailing }
+struct NewDocsBanner: View {
+    @ObservedObject var model: AppModel
     var body: some View {
-        HStack {
-            Text(text).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.accentColor)
+            Text("刚生成 \(model.newDocCount) 篇飞书文档").font(.system(size: 12))
             Spacer()
-            if let trailing { Text(trailing).font(.system(size: 11)).foregroundStyle(.tertiary) }
+            Button("全部打开", action: model.openAllNew)
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.accentColor)
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.1)))
+        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
     }
 }
 
-struct EmptyState: View {
-    var body: some View {
-        VStack(spacing: 10) {
-            LogoGlyph().fill(Color.secondary.opacity(0.35)).frame(width: 54, height: 38)
-            Text("插上 Mini 2S").font(.system(size: 13, weight: .semibold))
-            Text("录音会自动导入到这台 Mac，\n然后在这里一键生成飞书文档。")
-                .font(.system(size: 11.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 26)
-        .card()
-    }
-}
-
-// MARK: 录音列表
-
-struct RecordingList: View {
+struct RecordingsList: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        let rows = VStack(spacing: 0) {
-            ForEach(Array(model.groups.enumerated()), id: \.element.id) { i, g in
-                if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 0.5).padding(.leading, 40) }
-                RecordingRow(group: g, isOn: model.selected.contains(g.id),
-                             toggle: {
-                                 if model.selected.contains(g.id) { model.selected.remove(g.id) }
-                                 else { model.selected.insert(g.id) }
-                             },
-                             open: { model.open($0) })
+        let list = model.visibleGroups
+        SectionHeader(title: "录音", trailing: list.isEmpty ? nil : "已选 \(model.selected.count)")
+        if list.isEmpty {
+            Text("设备里还没有录音").font(.system(size: 12)).foregroundStyle(.secondary)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+        } else {
+            let rows = VStack(spacing: 0) {
+                ForEach(list) { g in RecordingRow(model: model, group: g) }
             }
-        }
-        Group {
-            if model.groups.count > 3 {
-                ScrollView { rows }.frame(height: 3.4 * 50)
+            if list.count > 5 {
+                ScrollView { rows }.frame(height: 5 * 38)
             } else {
                 rows
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .card()
+        if model.olderCount > 0 {
+            MenuRow(action: { model.showOlder.toggle() }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(model.showOlder ? 90 : 0))
+                    Text(model.showOlder ? "收起更早的录音" : "更早的录音")
+                    Spacer()
+                    Text("\(model.olderCount) 段")
+                }
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+                .padding(.leading, 6)
+            }
+        }
     }
 }
 
 struct RecordingRow: View {
+    @ObservedObject var model: AppModel
     let group: RecordingGroup
-    let isOn: Bool
-    let toggle: () -> Void
-    let open: (String) -> Void
-    @StateObject private var hover = Flag()
 
     var body: some View {
-        HStack(spacing: 10) {
-            CheckMark(isOn: isOn)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(group.title).font(.system(size: 13, weight: .medium))
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        let isOn = model.selected.contains(group.id)
+        let seen = group.isDone && !group.isNew && !isOn
+        HStack(spacing: 2) {
+            MenuRow(action: { model.toggle(group) }) {
+                HStack(spacing: 9) {
+                    CircleIcon(symbol: "waveform", style: style(isOn), dot: group.isNew && !isOn)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(group.title).font(.system(size: 13))
+                        Text(group.subtitle).font(.system(size: 11)).lineLimit(1)
+                            .foregroundStyle(group.isFailed ? Color(nsColor: .systemOrange) : (seen ? .secondary : .secondary))
+                    }
+                    .foregroundStyle(seen ? .secondary : .primary)
+                }
             }
-            Spacer(minLength: 6)
-            if group.isDone {
-                docButton
-            } else {
-                WaveformView(peaks: group.peaks ?? [], active: isOn).frame(width: 84, height: 22)
-            }
+            if group.isDone { openButton }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 50)
-        .background(hover.on ? Theme.hover : .clear)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: toggle)
-        .onHover { hover.on = $0 }
     }
 
-    private var detail: String {
-        if group.job?.status == "failed" { return "\(group.subtitle) · 上次处理失败" }
-        if group.isDone { return "\(group.subtitle) · 已生成\(group.docs.map(\.name).joined(separator: "、"))" }
-        return group.subtitle
+    private func style(_ isOn: Bool) -> CircleStyle {
+        if isOn { return .selected }
+        if group.isFailed { return .failed }
+        if group.isDone { return .done }
+        return .normal
     }
 
-    @ViewBuilder private var docButton: some View {
-        if group.docs.count == 1, let d = group.docs.first {
-            Button("打开") { open(d.doc_url) }.buttonStyle(PillButtonStyle()).help(d.title)
+    @ViewBuilder private var openButton: some View {
+        let docs = group.docs
+        if docs.count == 1, let d = docs.first {
+            Button { model.open(d, of: group) } label: { arrow }
+                .buttonStyle(.plain).help("在飞书中打开：\(d.title)")
         } else {
             Menu {
-                ForEach(group.docs) { d in Button(d.name) { open(d.doc_url) } }
+                ForEach(docs) { d in Button(d.name) { model.open(d, of: group) } }
                 if let m = group.job?.minute_url, !m.isEmpty {
                     Divider()
-                    Button("妙记原文") { open(m) }
+                    Button("妙记原文") { model.open(m) }
                 }
-            } label: {
-                HStack(spacing: 3) {
-                    Text("打开")
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                }
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .padding(.horizontal, 11).padding(.vertical, 4.5)
-                .background(Capsule().fill(Theme.accentSoft))
-            }
+            } label: { arrow }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .help("在飞书中打开")
         }
+    }
+
+    private var arrow: some View {
+        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 24, height: 24).contentShape(Rectangle())
+            .padding(.trailing, 6)
     }
 }
 
-struct CheckMark: View {
-    let isOn: Bool
-    var size: CGFloat = 18
-    var body: some View {
-        ZStack {
-            if isOn {
-                Circle().fill(Theme.gradient)
-                Image(systemName: "checkmark").font(.system(size: size * 0.5, weight: .bold))
-                    .foregroundStyle(.white)
-            } else {
-                Circle().strokeBorder(Color.secondary.opacity(0.4), lineWidth: 1.5)
-            }
-        }
-        .frame(width: size, height: size)
-    }
-}
-
-struct WaveformView: View {
-    let peaks: [Double]
-    let active: Bool
-
-    var body: some View {
-        GeometryReader { geo in
-            let values = peaks.isEmpty ? Array(repeating: 0.12, count: 24) : peaks
-            let gap: CGFloat = 1.5
-            let w = max(1.5, (geo.size.width - gap * CGFloat(values.count - 1)) / CGFloat(values.count))
-            HStack(alignment: .center, spacing: gap) {
-                ForEach(Array(values.enumerated()), id: \.offset) { _, v in
-                    Capsule().frame(width: w, height: max(2.5, geo.size.height * CGFloat(v)))
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-        }
-        .foregroundStyle(active ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.secondary.opacity(0.3)))
-    }
-}
-
-// MARK: 场景
-
-struct ScenarioTile: View {
-    @ObservedObject var model: AppModel
-    let scenario: Scenario
-
-    var body: some View {
-        let isOn = model.scenarios.contains(scenario.id)
-        let list = model.templates(for: scenario.id)
-        let current = model.template(for: scenario.id)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                Image(systemName: scenario.icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isOn ? AnyShapeStyle(Color.white) : AnyShapeStyle(Color.secondary))
-                    .frame(width: 30, height: 30)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(isOn ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.hover)))
-                Spacer()
-                CheckMark(isOn: isOn, size: 17)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(scenario.name).font(.system(size: 13, weight: .semibold))
-                if list.count > 1 {
-                    Menu {
-                        ForEach(list) { t in
-                            Button { model.chosenTemplate[scenario.id] = t.id } label: {
-                                if t.id == current?.id { Label(t.name, systemImage: "checkmark") } else { Text(t.name) }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(current?.name ?? scenario.blurb)
-                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 7.5, weight: .bold))
-                        }
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(isOn ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.secondary))
-                        .contentShape(Rectangle())
-                    }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                } else {
-                    Text(current?.name ?? scenario.blurb).font(.system(size: 11.5))
-                        .foregroundStyle(isOn ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.secondary))
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card))
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.shadow).offset(y: 1).blur(radius: 2))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(isOn ? Theme.accentSoft : .clear))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(isOn ? Theme.accent.opacity(0.7) : Theme.hairline, lineWidth: isOn ? 1.2 : 0.5))
-        .contentShape(Rectangle())
-        .onTapGesture { model.toggle(scenario.id) }
-    }
-}
-
-// MARK: 方式
-
-struct MethodCard: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        HStack(spacing: 0) {
-            MethodPicker(icon: "waveform", title: "转写", selection: $model.asr,
-                         options: [("feishu", "飞书妙记"), ("local", "本地")])
-            Rectangle().fill(Theme.hairline).frame(width: 0.5, height: 26)
-            MethodPicker(icon: "wand.and.stars", title: "整理", selection: $model.engine,
-                         options: [("codex", "Codex"), ("local", "本地模型"), ("none", "不整理")])
-        }
-        .card(radius: 12)
-    }
-}
-
-struct MethodPicker: View {
-    let icon: String
+/// 「转写　飞书妙记 ⌃⌄」这种一行：左边名称，右边当前值，点开是菜单
+struct OptionMenuRow: View {
     let title: String
-    @Binding var selection: String
+    @Binding var value: String
     let options: [(String, String)]
 
     var body: some View {
-        Menu {
-            ForEach(options, id: \.0) { id, name in
-                Button { selection = id } label: {
-                    if id == selection { Label(name, systemImage: "checkmark") } else { Text(name) }
+        HStack {
+            Text(title).font(.system(size: 13))
+            Spacer()
+            Menu {
+                ForEach(options, id: \.0) { id, name in
+                    Button { value = id } label: {
+                        if id == value { Label(name, systemImage: "checkmark") } else { Text(name) }
+                    }
                 }
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon).font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.accent).frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 10.5)).foregroundStyle(.secondary)
-                    Text(options.first { $0.0 == selection }?.1 ?? "").font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(options.first { $0.0 == value }?.1 ?? "")
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold))
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.tertiary)
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .padding(.horizontal, 8).padding(.vertical, 5)
     }
 }
 
-struct NoteField: View {
-    @Binding var text: String
+// MARK: - 未连接
+
+struct EmptyState: View {
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "text.bubble").font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.tertiary).frame(width: 18)
-            TextField("补充说明（可选），如：重点关注价格", text: $text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+        VStack(spacing: 6) {
+            LogoGlyph().fill(Color.secondary.opacity(0.7)).frame(width: 46, height: 32)
+            Text("插上录音设备").font(.system(size: 13, weight: .semibold)).padding(.top, 6)
+            Text("录音会自动导入到这台 Mac，然后在这里选场景、生成飞书文档。")
+                .font(.system(size: 11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
-        .card(radius: 12)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 24)
     }
 }
 
-// MARK: - 进度
+// MARK: - 处理中 / 失败
 
 struct ProgressSection: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(model.runningTitle).font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text(model.queueText).font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                .padding(.bottom, 12)
-                ForEach(Array(model.stages.enumerated()), id: \.element.id) { i, s in
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(spacing: 2) {
-                            StageIcon(status: s.status).frame(width: 18, height: 18)
-                            if i < model.stages.count - 1 {
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(s.status == .done ? Theme.success.opacity(0.5) : Theme.hairline)
-                                    .frame(width: 1.5, height: 12)
-                            }
-                        }
-                        HStack {
-                            Text(s.name).font(.system(size: 12.5, weight: s.status == .running ? .medium : .regular))
-                                .foregroundStyle(s.status == .pending || s.status == .skipped ? .secondary : .primary)
-                            Spacer()
-                            Text(s.status == .skipped ? "已有，跳过" : (s.status == .running ? s.detail : ""))
-                                .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
-                        }
-                        .frame(height: 18)
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeader(title: model.phase == .failed ? "处理失败" : "正在处理",
+                          trailing: model.queueTotal > 1 ? "第 \(model.queueIndex) 段，共 \(model.queueTotal) 段" : nil)
+            if let g = model.runningGroup {
+                HStack(spacing: 9) {
+                    CircleIcon(symbol: "waveform", style: model.phase == .failed ? .failed : .selected)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(g.title).font(.system(size: 13))
+                        Text(g.lengthText).font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
+                .padding(.horizontal, 8).padding(.vertical, 5)
             }
-            .padding(14)
-            .card()
-
+            ProgressView(value: model.progress)
+                .progressViewStyle(.linear)
+                .tint(model.phase == .failed ? Color(nsColor: .systemOrange) : .accentColor)
+                .padding(.horizontal, 8).padding(.top, 3).padding(.bottom, 6)
+            ForEach(model.stages) { s in
+                HStack(spacing: 9) {
+                    StageIcon(status: s.status).frame(width: 16, height: 16)
+                    Text(s.name).font(.system(size: 13, weight: s.status == .running ? .semibold : .regular))
+                        .foregroundStyle(s.status == .pending || s.status == .skipped ? .secondary : .primary)
+                    Spacer(minLength: 6)
+                    Text(s.status == .skipped ? "已有，跳过" : s.detail)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 4)
+            }
             if model.phase == .failed {
-                Text(model.errorText).font(.system(size: 11.5)).foregroundStyle(Theme.danger)
+                Text(model.errorText).font(.system(size: 11)).foregroundStyle(Color(nsColor: .systemRed))
                     .lineLimit(5).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.danger.opacity(0.1)))
+                    .padding(.horizontal, 8).padding(.top, 6)
                 HStack(spacing: 8) {
-                    Button("返回", action: model.dismissResult).buttonStyle(SecondaryButtonStyle())
-                    Button("重试", action: model.retry).buttonStyle(PrimaryButtonStyle(height: 34))
-                }
-            } else {
-                HStack {
-                    Text("可以关掉面板，完成后会通知你").font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     Spacer()
-                    Button("取消", action: model.cancel).buttonStyle(PillButtonStyle())
+                    Button("返回", action: model.dismissFailure).controlSize(.regular)
+                    Button("重试", action: model.retry).buttonStyle(.borderedProminent).controlSize(.regular)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
+            } else {
+                if let n = model.nextGroup {
+                    Text("接下来：\(n.title) · \(n.duration_text)").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 4)
+                }
+                MenuDivider()
+                HStack {
+                    Text("可以关掉面板，完成后会通知你。").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消", action: model.cancel).controlSize(.small)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
             }
         }
     }
@@ -470,119 +432,45 @@ struct StageIcon: View {
     let status: StageStatus
     var body: some View {
         switch status {
-        case .pending: Circle().strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1.5).padding(1)
-        case .running: ProgressView().controlSize(.small).scaleEffect(0.75)
-        case .done: Image(systemName: "checkmark.circle.fill").font(.system(size: 16)).foregroundStyle(Theme.success)
-        case .skipped: Image(systemName: "checkmark.circle").font(.system(size: 16)).foregroundStyle(Color.secondary.opacity(0.5))
-        case .failed: Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(Theme.danger)
+        case .pending: Circle().strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1.5).padding(3.5)
+        case .running: ProgressView().controlSize(.small).scaleEffect(0.7)
+        case .done: Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.accentColor)
+        case .skipped: Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.accentColor.opacity(0.5))
+        case .failed: Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Color(nsColor: .systemRed))
         }
     }
 }
 
-// MARK: - 结果
+// MARK: - 底部
 
-struct ResultSection: View {
-    @ObservedObject var model: AppModel
+struct FooterRows: View {
+    @StateObject private var hoverSettings = Flag()
+    @StateObject private var hoverQuit = Flag()
 
     var body: some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 8) {
-                ZStack {
-                    Circle().fill(Theme.gradient).frame(width: 40, height: 40)
-                        .shadow(color: Theme.brandBottom.opacity(0.3), radius: 6, y: 3)
-                    Image(systemName: "checkmark").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-                }
-                Text(model.results.count > 1 ? "已生成 \(model.results.count) 篇飞书文档" : "飞书文档已生成")
-                    .font(.system(size: 13.5, weight: .semibold))
+        VStack(spacing: 0) {
+            SettingsLink {
+                Text("设置…").font(.system(size: 13))
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
-            .padding(.top, 4)
+            .buttonStyle(.plain)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(hoverSettings.on ? Color.primary.opacity(0.08) : .clear))
+            .onHover { hoverSettings.on = $0 }
+            .simultaneousGesture(TapGesture().onEnded { NSApp.activate(ignoringOtherApps: true) })
+            .keyboardShortcut(",", modifiers: .command)
 
-            VStack(spacing: 0) {
-                ForEach(Array(model.results.enumerated()), id: \.element.id) { i, r in
-                    if i > 0 { Rectangle().fill(Theme.hairline).frame(height: 0.5).padding(.leading, 44) }
-                    HStack(spacing: 10) {
-                        Image(systemName: "doc.text.fill").font(.system(size: 13))
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.accentSoft))
-                        VStack(alignment: .leading, spacing: 2) {
-                            // 标题形如「日期 类型｜主题」，日期和类型下一行已有，这里只显示主题
-                            Text(r.title.split(separator: "｜").last.map(String.init) ?? r.title)
-                                .font(.system(size: 12.5, weight: .medium)).lineLimit(1)
-                            Text("\(r.kind) · \(r.groupTitle)").font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 6)
-                        Button("打开") { model.open(r.docURL) }.buttonStyle(PillButtonStyle(filled: true))
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 52)
-                }
+            Button { NSApp.terminate(nil) } label: {
+                Text("退出 Debrief").font(.system(size: 13))
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
-            .card()
-
-            HStack(spacing: 8) {
-                if !model.minuteURL.isEmpty {
-                    Button("妙记原文") { model.open(model.minuteURL) }.buttonStyle(SecondaryButtonStyle())
-                }
-                Button("完成", action: model.dismissResult).buttonStyle(SecondaryButtonStyle())
-            }
-            Text("想换个场景再出一篇？点完成后重新选择，不会重复上传。")
-                .font(.system(size: 10.5)).foregroundStyle(.tertiary)
+            .buttonStyle(.plain)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(hoverQuit.on ? Color.primary.opacity(0.08) : .clear))
+            .onHover { hoverQuit.on = $0 }
+            .keyboardShortcut("q", modifiers: .command)
         }
-    }
-}
-
-// MARK: - 设置
-
-final class LoginItem: ObservableObject {
-    @Published var enabled = SMAppService.mainApp.status == .enabled
-    func set(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-        } catch {}
-        enabled = SMAppService.mainApp.status == .enabled
-    }
-}
-
-struct SettingsView: View {
-    @AppStorage("folderToken") private var folderToken = ""
-    @AppStorage("codexModel") private var codexModel = "gpt-6.1-sol"
-    @AppStorage("codexEffort") private var codexEffort = "medium"
-    @AppStorage("localURL") private var localURL = "http://localhost:11434/v1"
-    @AppStorage("localModel") private var localModel = "qwen3:8b"
-    @AppStorage("whisperModel") private var whisperModel = "~/Downloads/ggml-small-q5_1.bin"
-    @AppStorage("cleanupDevice") private var cleanupDevice = false
-    @StateObject private var login = LoginItem()
-
-    var body: some View {
-        Form {
-            Section("通用") {
-                Toggle("登录时自动启动", isOn: Binding(get: { login.enabled }, set: login.set))
-                Toggle("导入满 7 天后，清理设备上的录音", isOn: $cleanupDevice)
-                LabeledContent("本地录音库") {
-                    Button("在访达中显示") {
-                        NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
-                            .appendingPathComponent("Debrief"))
-                    }
-                }
-            }
-            Section("飞书") {
-                TextField("文件夹 token", text: $folderToken, prompt: Text("留空则放在云盘根目录"))
-            }
-            Section("Codex") {
-                TextField("模型", text: $codexModel)
-                Picker("推理强度", selection: $codexEffort) {
-                    Text("低").tag("low"); Text("中").tag("medium"); Text("高").tag("high")
-                }
-            }
-            Section("本地") {
-                TextField("模型服务地址", text: $localURL)
-                TextField("整理模型", text: $localModel)
-                TextField("whisper 模型文件", text: $whisperModel)
-            }
-        }
-        .formStyle(.grouped)
-        .frame(width: 440)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }

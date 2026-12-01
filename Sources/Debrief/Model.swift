@@ -18,27 +18,18 @@ struct StageRow: Identifiable {
     var detail: String = ""
 }
 
-struct RunResult: Identifiable {
-    let id = UUID()
-    let groupTitle: String
-    let kind: String
-    let title: String
-    let docURL: String
-}
+enum Phase: Equatable { case idle, running, failed }
 
-enum Phase: Equatable { case idle, running, finished, failed }
-
-/// 场景：决定一段录音要产出什么。可以单选，也可以都选。
-struct Scenario: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let icon: String
-    let blurb: String
-
-    static let all = [
-        Scenario(id: "meeting", name: "会议", icon: "person.2.fill", blurb: "纪要、决策和待办"),
-        Scenario(id: "customer", name: "客户现场", icon: "building.2.fill", blurb: "整理成产品需求"),
-    ]
+/// 设置里编辑中的模板（新建时 id 为空）
+struct TemplateDraft: Identifiable {
+    var id: String
+    var name: String
+    var desc: String
+    var docTitle: String
+    var prompt: String
+    var icon: String
+    var builtin: Bool
+    var isNew: Bool
 }
 
 @MainActor
@@ -48,13 +39,15 @@ final class AppModel: NSObject, ObservableObject {
 
     // 设备与录音
     @Published var device: DeviceState = .disconnected
+    @Published var deviceName = ""
     @Published var groups: [RecordingGroup] = []
     @Published var templates: [TemplateInfo] = []
     @Published var selected: Set<String> = []
+    @Published var showOlder = false
 
-    // 场景、方式（记住上次选择）
-    @Published var scenarios: Set<String> { didSet { defaults.set(scenarios.sorted().joined(separator: ","), forKey: "scenarios") } }
-    @Published var chosenTemplate: [String: String] { didSet { defaults.set(chosenTemplate, forKey: "chosenTemplate") } }
+    // 场景（模板）、方式（记住上次选择）
+    @Published var scenes: Set<String> { didSet { defaults.set(Array(scenes), forKey: "selectedScenes") } }
+    @Published var disabledTemplates: Set<String> { didSet { defaults.set(Array(disabledTemplates), forKey: "disabledTemplates") } }
     @Published var asr: String { didSet { defaults.set(asr, forKey: "asr") } }
     @Published var engine: String { didSet { defaults.set(engine, forKey: "engine") } }
     @Published var note = ""
@@ -62,24 +55,31 @@ final class AppModel: NSObject, ObservableObject {
     // 运行状态
     @Published var phase: Phase = .idle
     @Published var stages: [StageRow] = []
-    @Published var runningTitle = ""
-    @Published var queueText = ""
-    @Published var results: [RunResult] = []
-    @Published var minuteURL = ""
+    @Published var runningGroup: RecordingGroup?
+    @Published var queueIndex = 0
+    @Published var queueTotal = 0
+    @Published var nextGroup: RecordingGroup?
     @Published var errorText = ""
+    @Published var iconFrame = 0
+
+    // 设置窗口
+    @Published var stats: Stats?
+    @Published var account: AccountInfo?
+    @Published var avatar: NSImage?
+    @Published var editing: TemplateDraft?
 
     private var queue: [RecordingGroup] = []
-    private var queueTotal = 0
     private var process: Process?
     private var volumeURL: URL?
+    private var mediaName = ""
+    private var iconTimer: Timer?
     private var canNotify: Bool { Bundle.main.bundleIdentifier != nil }
 
     override init() {
         Self.migrateLegacySettings()
         let d = UserDefaults.standard
-        let saved = (d.string(forKey: "scenarios") ?? "meeting").split(separator: ",").map(String.init)
-        scenarios = Set(saved.filter { id in Scenario.all.contains { $0.id == id } })
-        chosenTemplate = (d.dictionary(forKey: "chosenTemplate") as? [String: String]) ?? [:]
+        scenes = Set((d.array(forKey: "selectedScenes") as? [String]) ?? ["meeting"])
+        disabledTemplates = Set((d.array(forKey: "disabledTemplates") as? [String]) ?? [])
         asr = d.string(forKey: "asr") ?? "feishu"
         engine = d.string(forKey: "engine") ?? "codex"
         super.init()
@@ -90,16 +90,15 @@ final class AppModel: NSObject, ObservableObject {
         let d = UserDefaults.standard
         guard !d.bool(forKey: "migratedFromMini2S"),
               let old = UserDefaults(suiteName: "local.mini2s.menubar") else { return }
-        let keys = ["scenarios", "chosenTemplate", "asr", "engine", "template", "folderToken",
-                    "codexModel", "codexEffort", "localURL", "localModel", "whisperModel",
-                    "cleanupDevice", "batteryDeviceName"]
+        let keys = ["asr", "engine", "folderToken", "codexModel", "codexEffort", "localURL", "localModel",
+                    "whisperModel", "cleanupDevice", "batteryDeviceName"]
         for key in keys where d.object(forKey: key) == nil {
             if let value = old.object(forKey: key) { d.set(value, forKey: key) }
         }
         d.set(true, forKey: "migratedFromMini2S")
     }
 
-    private func setting(_ key: String, _ fallback: String) -> String {
+    func setting(_ key: String, _ fallback: String) -> String {
         let v = defaults.string(forKey: key) ?? ""
         return v.isEmpty ? fallback : v
     }
@@ -119,6 +118,7 @@ final class AppModel: NSObject, ObservableObject {
                 UNNotificationCategory(identifier: "NEW_RECORDINGS", actions: [process], intentIdentifiers: [])
             ])
         }
+        BatteryMonitor.shared.start()
         Task {
             await refresh()
             await checkVolumes(notify: false)
@@ -133,28 +133,44 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: 识别设备
 
-    /// Mini 2S 挂载后卷名是 "NO NAME"，不可靠；按设备介质名 "Mic Tx" 或录音文件夹命名识别。
-    private func isMini2S(_ url: URL) -> Bool {
+    /// 卷名是 "NO NAME"，不可靠；按设备介质名或录音文件夹命名识别。返回介质名（识别不到为 nil）。
+    private func recorderMediaName(_ url: URL) -> String? {
+        var media: String?
         if let session = DASessionCreate(kCFAllocatorDefault),
            let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
-           let desc = DADiskCopyDescription(disk) as? [String: Any],
-           let media = desc[kDADiskDescriptionMediaNameKey as String] as? String,
-           media.localizedCaseInsensitiveContains("Mic Tx") {
-            return true
+           let desc = DADiskCopyDescription(disk) as? [String: Any] {
+            media = desc[kDADiskDescriptionMediaNameKey as String] as? String
+            if let m = media, m.localizedCaseInsensitiveContains("Mic Tx") { return m }
         }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
-        return names.contains { $0.range(of: #"^TX_MIC\d+_\d{8}_\d{6}$"#, options: .regularExpression) != nil }
+        let hasRecordings = names.contains { $0.range(of: #"^TX_MIC\d+_\d{8}_\d{6}$"#, options: .regularExpression) != nil }
+        return hasRecordings ? (media ?? url.lastPathComponent) : nil
+    }
+
+    /// 面板标题：识别到什么设备就显示什么名字。蓝牙连着时用蓝牙名（去掉序列号），否则用 U 盘的介质名。
+    func updateDeviceName() {
+        if let bt = BatteryMonitor.shared.deviceName, !bt.isEmpty {
+            deviceName = bt.replacingOccurrences(of: #"\s+(TX|RX)?-?\d{4,}$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        } else {
+            deviceName = mediaName
+        }
     }
 
     func checkVolumes(notify: Bool) async {
         let vols = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
-        let found = vols.first { $0.path.hasPrefix("/Volumes/") && isMini2S($0) }
-        guard let vol = found else {
+        var found: (URL, String)?
+        for v in vols where v.path.hasPrefix("/Volumes/") {
+            if let name = recorderMediaName(v) { found = (v, name); break }
+        }
+        guard let (vol, media) = found else {
             volumeURL = nil
             device = .disconnected
             return
         }
+        mediaName = media
+        updateDeviceName()
         if volumeURL == vol, device != .disconnected { return }
         volumeURL = vol
         device = .importing
@@ -174,68 +190,101 @@ final class AppModel: NSObject, ObservableObject {
         guard let out = try? await Core.decode(ListOutput.self, ["list"]) else { return }
         groups = out.groups
         templates = out.templates
+        scenes = scenes.intersection(Set(enabledTemplates.map(\.id)))
         selected = selected.intersection(Set(groups.map(\.id)))
         if selected.isEmpty, phase == .idle {
             selected = Set(groups.filter { !$0.isDone }.map(\.id))
         }
     }
 
-    // MARK: 场景与模板
+    // MARK: 录音列表（未处理的全显示；最近 7 天已生成的置灰；更早的收起）
 
-    func templates(for scenario: String) -> [TemplateInfo] {
-        templates.filter { ($0.scenario ?? "meeting") == scenario }
+    private var cutoff: Date { Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? .distantPast }
+
+    var visibleGroups: [RecordingGroup] {
+        groups.filter { !$0.isDone || $0.isNew || $0.startDate >= cutoff || showOlder }
     }
 
-    func template(for scenario: String) -> TemplateInfo? {
-        let list = templates(for: scenario)
-        return list.first { $0.id == chosenTemplate[scenario] } ?? list.first
+    var olderCount: Int { groups.filter { $0.isDone && !$0.isNew && $0.startDate < cutoff }.count }
+
+    var newDocCount: Int { groups.filter(\.isNew).reduce(0) { $0 + $1.docs.count } }
+
+    func toggle(_ g: RecordingGroup) {
+        if selected.contains(g.id) { selected.remove(g.id) } else { selected.insert(g.id) }
     }
 
-    func toggle(_ scenario: String) {
-        if scenarios.contains(scenario) { scenarios.remove(scenario) } else { scenarios.insert(scenario) }
+    // MARK: 场景（启用的模板）
+
+    var enabledTemplates: [TemplateInfo] { templates.filter { !disabledTemplates.contains($0.id) } }
+
+    func toggleScene(_ id: String) {
+        if scenes.contains(id) { scenes.remove(id) } else { scenes.insert(id) }
     }
 
-    /// 本次要生成的文档模板（按场景顺序）
-    var activeTemplates: [TemplateInfo] {
-        Scenario.all.filter { scenarios.contains($0.id) }.compactMap { template(for: $0.id) }
-    }
-
+    var activeTemplates: [TemplateInfo] { enabledTemplates.filter { scenes.contains($0.id) } }
     var docsPerRecording: Int { engine == "none" ? 1 : activeTemplates.count }
     var docCount: Int { selected.count * docsPerRecording }
     var canStart: Bool { !selected.isEmpty && docsPerRecording > 0 && phase != .running }
 
+    var buttonTitle: String {
+        if selected.isEmpty { return "先选一段录音" }
+        if docsPerRecording == 0 { return "先选一个场景" }
+        if engine == "none" { return docCount > 1 ? "生成 \(docCount) 篇逐字稿" : "生成逐字稿文档" }
+        return docCount > 1 ? "生成 \(docCount) 篇飞书文档" : "生成飞书文档"
+    }
+
+    var hint: String {
+        var parts = [asr == "feishu" ? "音频上传到飞书妙记" : "音频不出本机"]
+        if engine == "codex" { parts.append("逐字稿交给 Codex 整理") }
+        if engine == "local" { parts.append("本地模型整理") }
+        return parts.joined(separator: " · ")
+    }
+
     // MARK: 运行流水线
+
+    var progress: Double {
+        guard !stages.isEmpty else { return 0 }
+        let done = stages.filter { $0.status == .done || $0.status == .skipped }.count
+        let running = stages.contains { $0.status == .running } ? 0.5 : 0
+        return (Double(done) + running) / Double(stages.count)
+    }
 
     func startRun() {
         guard canStart else { return }
         queue = groups.filter { selected.contains($0.id) }.sorted { $0.start < $1.start }
         queueTotal = queue.count
-        results = []
-        minuteURL = ""
+        queueIndex = 0
         errorText = ""
         phase = .running
+        startIconAnimation()
         runNext()
     }
 
     private func runNext() {
         guard !queue.isEmpty else {
-            phase = .finished
+            phase = .idle
             note = ""
-            Task { await refresh() }
-            notifyDone()
+            stopIconAnimation()
+            selected = []
+            Task { await refresh(); notifyDone() }
             return
         }
         let g = queue.removeFirst()
         let tpls = activeTemplates
-        runningTitle = g.title
-        queueText = queueTotal > 1 ? "\(queueTotal - queue.count) / \(queueTotal)" : ""
+        runningGroup = g
+        nextGroup = queue.first
+        queueIndex += 1
         var rows = [StageRow(id: "merge", name: "合并片段")]
         if asr == "feishu" { rows.append(StageRow(id: "upload", name: "上传到飞书")) }
         rows.append(StageRow(id: "transcribe", name: asr == "feishu" ? "妙记转写" : "本地转写"))
         if engine == "none" {
-            rows.append(StageRow(id: "doc:transcript", name: "写入逐字稿文档"))
+            rows.append(StageRow(id: "doc:transcript", name: "写入逐字稿"))
         } else {
-            rows += tpls.map { StageRow(id: "doc:\($0.id)", name: "生成\($0.name)") }
+            // 「生成会议纪要」「生成需求清单」：说明是个简短名词时用说明，否则用模板名
+            rows += tpls.map { t in
+                let kind = (t.desc.isEmpty || t.desc.contains("、") || t.desc.count > 6) ? t.name : t.desc
+                return StageRow(id: "doc:\(t.id)", name: "生成\(kind)", detail: kind == t.name ? "" : t.name)
+            }
         }
         stages = rows
 
@@ -263,17 +312,8 @@ final class AppModel: NSObject, ObservableObject {
                 default: break
                 }
                 if let msg = ev.msg { self.stages[i].detail = msg }
-                if state == "done", let url = ev.doc_url {
-                    let kind = self.stages[i].name.replacingOccurrences(of: "生成", with: "")
-                        .replacingOccurrences(of: "写入", with: "")
-                    self.results.append(RunResult(groupTitle: g.title, kind: kind,
-                                                  title: ev.title ?? g.title, docURL: url))
-                }
             }
-            if ev.done == true {
-                finished = true
-                if let m = ev.minute_url, !m.isEmpty { self.minuteURL = m }
-            }
+            if ev.done == true { finished = true }
             if let err = ev.error {
                 finished = true
                 self.fail(err, stage: ev.stage)
@@ -293,6 +333,7 @@ final class AppModel: NSObject, ObservableObject {
         errorText = message
         queue = []
         phase = .failed
+        stopIconAnimation()
         Task { await refresh() }
     }
 
@@ -301,12 +342,12 @@ final class AppModel: NSObject, ObservableObject {
         process = nil
         queue = []
         phase = .idle
+        stopIconAnimation()
         Task { await refresh() }
     }
 
-    func dismissResult() {
+    func dismissFailure() {
         phase = .idle
-        results = []
         errorText = ""
         Task { await refresh() }
     }
@@ -316,12 +357,117 @@ final class AppModel: NSObject, ObservableObject {
         startRun()
     }
 
+    // MARK: 菜单栏图标动画（处理中三根竖条跳动）
+
+    private func startIconAnimation() {
+        iconTimer?.invalidate()
+        iconTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.iconFrame += 1 }
+        }
+    }
+
+    private func stopIconAnimation() {
+        iconTimer?.invalidate()
+        iconTimer = nil
+    }
+
+    // MARK: 打开文档
+
     func open(_ urlString: String?) {
         guard let s = urlString, let url = URL(string: s) else { return }
         NSWorkspace.shared.open(url)
     }
 
-    /// 调试用：`Debrief --autorun [--no-publish]` 按当前设置处理所有未完成的录音，把进度打印到终端后退出。
+    func open(_ doc: DocInfo, of group: RecordingGroup) {
+        open(doc.doc_url)
+        markOpened(group)
+    }
+
+    func openAllNew() {
+        for g in groups where g.isNew {
+            for d in g.docs { open(d.doc_url) }
+            markOpened(g)
+        }
+    }
+
+    private func markOpened(_ g: RecordingGroup) {
+        guard g.isNew else { return }
+        Task {
+            _ = try? await Core.run(["mark-opened", "--group", g.id])
+            await refresh()
+        }
+    }
+
+    // MARK: 设置
+
+    func loadStats() async {
+        if Snapshot.directory != nil, stats != nil { return }
+        stats = try? await Core.decode(Stats.self, ["stats"])
+    }
+
+    func loadAccount() async {
+        if Snapshot.directory != nil, account != nil { return }
+        let info = try? await Core.decode(AccountInfo.self, ["account"])
+        account = info ?? AccountInfo(ok: false, name: nil, avatar: nil, error: "读取失败")
+        guard let s = info?.avatar, let url = URL(string: s) else { avatar = nil; return }
+        let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Debrief/cache/avatar.img")
+        if let (data, _) = try? await URLSession.shared.data(from: url), let img = NSImage(data: data) {
+            try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: cache)
+            avatar = img
+        } else {
+            avatar = NSImage(contentsOf: cache)
+        }
+    }
+
+    func setTemplate(_ id: String, enabled: Bool) {
+        if enabled { disabledTemplates.remove(id) } else { disabledTemplates.insert(id); scenes.remove(id) }
+    }
+
+    func edit(_ t: TemplateInfo) {
+        editing = TemplateDraft(id: t.id, name: t.name, desc: t.desc, docTitle: t.doc_title,
+                                prompt: t.prompt, icon: t.icon, builtin: t.builtin, isNew: false)
+    }
+
+    func newTemplate() {
+        editing = TemplateDraft(id: "", name: "", desc: "", docTitle: "{date} {topic}",
+                                prompt: "## 要点\n\n## 待办\n", icon: "doc.text", builtin: false, isNew: true)
+    }
+
+    func save(_ d: TemplateDraft) async {
+        let payload: [String: String] = ["id": d.id, "name": d.name, "desc": d.desc,
+                                         "doc_title": d.docTitle, "prompt": d.prompt, "icon": d.icon]
+        let data = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await Core.run(["template", "save"], input: data)
+        editing = nil
+        await refresh()
+    }
+
+    func templateAction(_ action: String, _ id: String) async {
+        _ = try? await Core.run(["template", action, "--id", id])
+        if action == "delete" { disabledTemplates.remove(id); scenes.remove(id) }
+        await refresh()
+    }
+
+    /// 内置模板的原始内容（用于「恢复默认」）
+    func defaultTemplate(for id: String) -> TemplateDraft? {
+        let url = Core.scriptURL.deletingLastPathComponent().appendingPathComponent("templates/\(id).md")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let parts = text.components(separatedBy: "---")
+        guard parts.count >= 3 else { return nil }
+        var meta: [String: String] = [:]
+        for line in parts[1].split(separator: "\n") {
+            guard let i = line.firstIndex(of: ":") else { continue }
+            meta[String(line[..<i]).trimmingCharacters(in: .whitespaces)] =
+                line[line.index(after: i)...].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+        }
+        let prompt = parts[2...].joined(separator: "---").trimmingCharacters(in: .whitespacesAndNewlines)
+        return TemplateDraft(id: id, name: meta["name"] ?? id, desc: meta["desc"] ?? "",
+                             docTitle: meta["doc_title"] ?? "{date} {topic}", prompt: prompt,
+                             icon: meta["icon"] ?? "doc.text", builtin: true, isNew: false)
+    }
+
+    /// 调试用：`Debrief --autorun [--all] [--no-publish]` 按当前设置处理录音，把进度打印到终端后退出。
     private func autorun() async {
         if CommandLine.arguments.contains("--all") { selected = Set(groups.map(\.id)) }
         else { selected = Set(groups.filter { !$0.isDone }.map(\.id)) }
@@ -333,10 +479,10 @@ final class AppModel: NSObject, ObservableObject {
             if line != last { print(line); last = line }
             try? await Task.sleep(for: .milliseconds(500))
         }
+        try? await Task.sleep(for: .milliseconds(800))
         print("phase:", phase, "error:", errorText)
-        for r in results { print("doc:", r.kind, "|", r.title, "|", r.docURL) }
-        if !minuteURL.isEmpty { print("minute:", minuteURL) }
-        exit(phase == .finished ? 0 : 1)
+        for g in groups where g.isNew { for d in g.docs { print("doc:", d.name, "|", d.title, "|", d.doc_url) } }
+        exit(phase == .idle && errorText.isEmpty ? 0 : 1)
     }
 
     // MARK: 通知
@@ -345,18 +491,21 @@ final class AppModel: NSObject, ObservableObject {
         guard canNotify, count > 0 else { return }
         let c = UNMutableNotificationContent()
         c.title = "发现 \(count) 场新录音"
-        c.body = "已从 Mini 2S 导入，可以拔出设备。点「开始处理」按上次的方式生成飞书文档。"
+        c.body = "已从 \(deviceName.isEmpty ? "录音设备" : deviceName) 导入，可以拔出设备。"
         c.categoryIdentifier = "NEW_RECORDINGS"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 
     private func notifyDone() {
-        guard canNotify, let last = results.last else { return }
+        let fresh = groups.filter(\.isNew)
+        let docs = fresh.flatMap(\.docs)
+        guard canNotify, let first = docs.first else { return }
         let c = UNMutableNotificationContent()
-        c.title = results.count > 1 ? "已生成 \(results.count) 篇飞书文档" : "飞书文档已生成"
-        c.body = results.map(\.title).joined(separator: "\n")
-        c.userInfo = ["url": last.docURL]
+        c.title = docs.count > 1 ? "已生成 \(docs.count) 篇飞书文档" : "飞书文档已生成"
+        let topics = docs.prefix(2).map { $0.title.split(separator: "｜").last.map(String.init) ?? $0.title }
+        c.body = topics.joined(separator: "、") + (docs.count > 2 ? "等" : "") + "。点按打开。"
+        c.userInfo = ["url": first.doc_url, "group": fresh.first?.id ?? ""]
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
@@ -369,7 +518,7 @@ extension AppModel: UNUserNotificationCenterDelegate {
         let url = response.notification.request.content.userInfo["url"] as? String
         await MainActor.run {
             if action == "PROCESS" { self.startRun() }
-            else if let url { self.open(url) }
+            else if url != nil { self.openAllNew() }
         }
     }
 

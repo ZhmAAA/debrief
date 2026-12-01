@@ -16,7 +16,7 @@ cp -R core/templates "$APP/Contents/Resources/core/"
 # App 图标：改了 tools/make_icon.swift 后删掉 Resources/AppIcon.icns 即可重新生成
 if [ ! -f Resources/AppIcon.icns ]; then
   ICONSET="$(mktemp -d)/AppIcon.iconset"
-  swift tools/make_icon.swift iconset "$ICONSET" barslines indigo
+  swift tools/make_icon.swift iconset "$ICONSET" barslines graphite
   mkdir -p Resources && iconutil -c icns "$ICONSET" -o Resources/AppIcon.icns
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
@@ -32,12 +32,12 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>Debrief</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSRemovableVolumesUsageDescription</key><string>读取 Mini 2S 上的录音文件并导入到本机。</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>读取录音设备上的录音文件并导入到本机。</string>
 </dict>
 </plist>
 EOF

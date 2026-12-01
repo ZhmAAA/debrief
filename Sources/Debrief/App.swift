@@ -13,12 +13,12 @@ struct DebriefApp: App {
             PanelView(model: model)
         } label: {
             Image(nsImage: MenuBarIcon.image(dimmed: model.device == .disconnected,
-                                             busy: model.phase == .running))
+                                             busyFrame: model.phase == .running ? model.iconFrame : nil))
         }
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView()
+            SettingsView(model: model)
         }
     }
 }

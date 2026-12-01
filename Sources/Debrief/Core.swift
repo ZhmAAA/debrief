@@ -22,6 +22,8 @@ struct JobInfo: Codable, Hashable {
     let minute_url: String?
     let error: String?
     let docs: [String: DocInfo]?
+    let opened: Bool?
+    let finished: String?
 
     /// 已生成的文档（兼容早期只有 doc_url 的记录）
     var allDocs: [DocInfo] {
@@ -37,7 +39,6 @@ struct RecordingGroup: Codable, Identifiable, Hashable {
     let duration: Double
     let duration_text: String
     let segments: [Segment]
-    let peaks: [Double]?
     let job: JobInfo?
 
     var startDate: Date {
@@ -50,28 +51,43 @@ struct RecordingGroup: Codable, Identifiable, Hashable {
     var title: String {
         let cal = Calendar.current
         let d = startDate
-        let time = d.formatted(date: .omitted, time: .shortened)
-        if cal.isDateInToday(d) { return "今天 \(time)" }
-        if cal.isDateInYesterday(d) { return "昨天 \(time)" }
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日"
-        return "\(f.string(from: d)) \(time)"
-    }
-
-    var subtitle: String {
-        segments.count > 1 ? "\(segments.count) 段 · \(duration_text)" : duration_text
+        f.dateFormat = "HH:mm"
+        let time = f.string(from: d)
+        if cal.isDateInToday(d) { return "今天 \(time)" }
+        if cal.isDateInYesterday(d) { return "昨天 \(time)" }
+        f.dateFormat = "M月d日 HH:mm"
+        return f.string(from: d)
     }
 
     var docs: [DocInfo] { job?.status == "done" ? (job?.allDocs ?? []) : [] }
     var isDone: Bool { !docs.isEmpty }
+    var isFailed: Bool { job?.status == "failed" }
+    /// 刚生成、还没打开过（显示蓝点）
+    var isNew: Bool { isDone && job?.opened == false }
+
+    var lengthText: String {
+        segments.count > 1 ? "\(segments.count) 段 · \(duration_text)" : duration_text
+    }
+
+    var subtitle: String {
+        if isFailed { return "\(duration_text) · 上次失败，选中后重试" }
+        if isDone { return "\(duration_text) · " + (isNew ? "" : "已生成") + docs.map(\.name).joined(separator: "、") }
+        return lengthText
+    }
 }
 
 struct TemplateInfo: Codable, Identifiable, Hashable {
     let id: String
     let name: String
+    let desc: String
     let icon: String
-    let scenario: String?
+    let doc_title: String
+    let prompt: String
+    let builtin: Bool
+    let modified: Bool
+    let custom: Bool
 }
 
 struct ListOutput: Codable {
@@ -85,6 +101,42 @@ struct ImportOutput: Codable {
     let skipped: Int
     let cleaned: Int
     let total: Int
+}
+
+struct SceneCount: Codable, Hashable {
+    let id: String
+    let name: String
+    let count: Int
+}
+
+struct Stats: Codable {
+    struct Longest: Codable { let duration_text: String; let start: String }
+    struct Busiest: Codable { let date: String; let count: Int }
+    let since: String
+    let days: Int
+    let first_use: String?
+    let meetings: Int
+    let hours: Double
+    let active_days: Int
+    let avg_minutes: Int
+    let month_meetings: Int
+    let docs: Int
+    let streak_longest: Int
+    let streak_current: Int
+    let per_day: [String: Double]
+    let scenes: [SceneCount]
+    let top_weekday: Int?
+    let longest: Longest?
+    let busiest: Busiest?
+    let codex_runs: Int
+    let requirements: Int
+}
+
+struct AccountInfo: Codable {
+    let ok: Bool
+    let name: String?
+    let avatar: String?
+    let error: String?
 }
 
 /// run 子命令逐行输出的进度事件
@@ -121,16 +173,22 @@ enum Core {
         return p
     }
 
-    /// 一次性命令（import / list），在后台线程执行，返回 stdout。
-    static func run(_ args: [String]) async throws -> Data {
+    /// 一次性命令，在后台线程执行，返回 stdout。input 会写入标准输入。
+    static func run(_ args: [String], input: Data? = nil) async throws -> Data {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let p = makeProcess(args)
                 let pipe = Pipe()
                 p.standardOutput = pipe
                 p.standardError = Pipe()
+                let inPipe = Pipe()
+                if input != nil { p.standardInput = inPipe }
                 do {
                     try p.run()
+                    if let input {
+                        inPipe.fileHandleForWriting.write(input)
+                        try? inPipe.fileHandleForWriting.close()
+                    }
                     let data = pipe.fileHandleForReading.readDataToEndOfFile()
                     p.waitUntilExit()
                     cont.resume(returning: data)
@@ -141,8 +199,8 @@ enum Core {
         }
     }
 
-    static func decode<T: Decodable>(_ type: T.Type, _ args: [String]) async throws -> T {
-        let data = try await run(args)
+    static func decode<T: Decodable>(_ type: T.Type, _ args: [String], input: Data? = nil) async throws -> T {
+        let data = try await run(args, input: input)
         return try JSONDecoder().decode(T.self, from: data)
     }
 

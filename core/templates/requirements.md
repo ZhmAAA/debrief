@@ -1,9 +1,8 @@
 ---
 id: requirements
-name: 需求清单
-icon: checklist
-scenario: customer
-needs_speakers: true
+name: 客户现场
+desc: 需求清单
+icon: building.2
 doc_title: "{date} 客户现场需求｜{topic}"
 ---
 你是产品经理。这是一段在客户现场沟通产品需求的录音逐字稿，请把客户提出的需求整理出来。

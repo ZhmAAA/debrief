@@ -264,30 +264,176 @@ def library_groups():
     return result
 
 
+BUILTIN_ORDER = ["meeting", "interview", "verbatim", "requirements"]
+TEMPLATE_KEYS = ["id", "name", "desc", "icon", "doc_title"]
+
+
+def parse_template(path):
+    parts = path.read_text().split("---", 2)
+    if len(parts) < 3:
+        return None
+    meta = dict(re.findall(r"^(\w+):\s*\"?(.*?)\"?\s*$", parts[1], re.M))
+    meta["prompt"] = parts[2].strip()
+    meta.setdefault("id", path.stem)
+    return meta
+
+
 def load_templates():
-    tpls = {}
-    for d in (HERE / "templates", USER_TPL):
-        if not d.exists():
-            continue
-        for f in sorted(d.glob("*.md")):
-            text = f.read_text()
-            parts = text.split("---", 2)
-            if len(parts) < 3:
+    """内置模板在 core/templates；用户改过或新建的在 ~/Debrief/templates，同 id 覆盖内置。"""
+    builtin = {}
+    for f in sorted((HERE / "templates").glob("*.md")):
+        t = parse_template(f)
+        if t:
+            builtin[t["id"]] = t
+    tpls = {k: dict(v, builtin=True, modified=False, custom=False) for k, v in builtin.items()}
+    if USER_TPL.exists():
+        for f in sorted(USER_TPL.glob("*.md")):
+            t = parse_template(f)
+            if not t:
                 continue
-            meta = dict(re.findall(r"^(\w+):\s*\"?(.*?)\"?\s*$", parts[1], re.M))
-            meta["prompt"] = parts[2].strip()
-            meta.setdefault("id", f.stem)
-            tpls[meta["id"]] = meta
-    order = ["meeting", "interview", "verbatim", "requirements"]
-    return dict(sorted(tpls.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99))
+            is_builtin = t["id"] in builtin
+            tpls[t["id"]] = dict(t, builtin=is_builtin, modified=is_builtin, custom=not is_builtin)
+    return dict(sorted(tpls.items(), key=lambda kv: (
+        BUILTIN_ORDER.index(kv[0]) if kv[0] in BUILTIN_ORDER else 99, kv[1].get("name", ""))))
+
+
+def template_json(t):
+    return {"id": t["id"], "name": t.get("name", t["id"]), "desc": t.get("desc", ""),
+            "icon": t.get("icon", "doc.text"),
+            "doc_title": t.get("doc_title", "{date} {topic}"), "prompt": t.get("prompt", ""),
+            "builtin": t["builtin"], "modified": t["modified"], "custom": t["custom"]}
 
 
 def cmd_list(a):
     out({"home": str(HOME), "groups": library_groups(),
-         "templates": [{"id": t["id"], "name": t.get("name", t["id"]),
-                        "icon": t.get("icon", "doc.text"),
-                        "scenario": t.get("scenario", "meeting")}
-                       for t in load_templates().values()]})
+         "templates": [template_json(t) for t in load_templates().values()]})
+
+
+def cmd_template(a):
+    """模板管理。save 从标准输入读 JSON：{id?, name, desc, doc_title, prompt}。"""
+    USER_TPL.mkdir(parents=True, exist_ok=True)
+    if a.action == "save":
+        data = json.loads(sys.stdin.read() or "{}")
+        tid = re.sub(r"[^A-Za-z0-9_-]", "", data.get("id") or "") or \
+            "custom_" + dt.datetime.now().strftime("%Y%m%d%H%M%S")
+        clean = lambda s: str(s or "").replace("\n", " ").replace('"', "”").strip()
+        text = "---\n" + "".join(f'{k}: "{clean(v)}"\n' if k == "doc_title" else f"{k}: {clean(v)}\n"
+                                 for k, v in [("id", tid), ("name", data.get("name") or "未命名模板"),
+                                              ("desc", data.get("desc")), ("icon", data.get("icon") or "doc.text"),
+                                              ("doc_title", data.get("doc_title") or "{date} {topic}")])
+        text += "---\n" + (data.get("prompt") or "").strip() + "\n"
+        (USER_TPL / f"{tid}.md").write_text(text)
+        out({"ok": True, "id": tid})
+    elif a.action in ("reset", "delete"):
+        p = USER_TPL / f"{a.id}.md"
+        if p.exists():
+            p.unlink()
+        out({"ok": True, "id": a.id})
+    elif a.action == "duplicate":
+        src = load_templates().get(a.id)
+        if not src:
+            out({"error": f"找不到模板 {a.id}"})
+            return 1
+        tid = "custom_" + dt.datetime.now().strftime("%Y%m%d%H%M%S")
+        sys.stdin = __import__("io").StringIO(json.dumps(dict(
+            template_json(src), id=tid, name=src.get("name", "") + " 副本")))
+        a.action = "save"
+        return cmd_template(a)
+    return 0
+
+
+def cmd_account(a):
+    """设置 · 服务：飞书 CLI 当前登录的账号（名字和头像），只读。"""
+    code, so, se = run_cmd(["lark-cli", "api", "GET", "/open-apis/authen/v1/user_info", "--as", "user"],
+                           timeout=20)
+    try:
+        data = json.loads(so)
+        u = data.get("data") or {}
+        if u.get("name"):
+            out({"ok": True, "name": u["name"],
+                 "avatar": u.get("avatar_middle") or u.get("avatar_url") or u.get("avatar_thumb") or ""})
+            return 0
+        err = data.get("error") or data.get("msg") or ""
+    except Exception:
+        err = (so or se).strip()[:200]
+    if not shutil.which("lark-cli"):
+        err = "没有找到飞书 CLI（lark-cli）"
+    out({"ok": False, "error": str(err) or "未登录"})
+    return 0
+
+
+def cmd_mark_opened(a):
+    job = Job(a.group)
+    job.update(opened=True)
+    out({"ok": True})
+
+
+def cmd_stats(a):
+    """设置 · 使用情况：只用本机录音库和生成记录统计。"""
+    groups = library_groups()
+    today = dt.date.today()
+    since = today - dt.timedelta(days=a.days - 1)
+    in_range = [g for g in groups if dt.datetime.fromisoformat(g["start"]).date() >= since]
+    by_day = {}
+    for g in in_range:
+        d = dt.datetime.fromisoformat(g["start"]).date().isoformat()
+        by_day.setdefault(d, {"minutes": 0.0, "count": 0})
+        by_day[d]["minutes"] += g["duration"] / 60
+        by_day[d]["count"] += 1
+    days_sorted = sorted(by_day)
+    # 连续天数
+    longest = cur = 0
+    prev = None
+    for d in days_sorted:
+        day = dt.date.fromisoformat(d)
+        cur = cur + 1 if prev and (day - prev).days == 1 else 1
+        longest = max(longest, cur)
+        prev = day
+    current = 0
+    probe = today
+    if probe.isoformat() not in by_day:
+        probe -= dt.timedelta(days=1)
+    while probe.isoformat() in by_day:
+        current += 1
+        probe -= dt.timedelta(days=1)
+    # 文档与场景
+    docs_total = codex_runs = req_count = 0
+    scene = {}
+    tpl_names = {k: v.get("name", k) for k, v in load_templates().items()}
+    for g in in_range:
+        job = g.get("job") or {}
+        for tid, d in (job.get("docs") or {}).items():
+            docs_total += 1
+            scene[tid] = scene.get(tid, 0) + 1
+            if job.get("engine") == "codex":
+                codex_runs += 1
+            if tid == "requirements":
+                md = JOBS / g["id"] / "requirements.md"
+                if md.exists():
+                    req_count += len(re.findall(r"^###\s*R\d+", md.read_text(), re.M))
+    weekday = [0] * 7
+    for g in in_range:
+        weekday[dt.datetime.fromisoformat(g["start"]).weekday()] += 1
+    longest_g = max(in_range, key=lambda g: g["duration"], default=None)
+    busiest = max(by_day.items(), key=lambda kv: kv[1]["count"], default=None)
+    month = [g for g in groups if g["start"][:7] == today.isoformat()[:7]]
+    total_sec = sum(g["duration"] for g in in_range)
+    out({
+        "since": since.isoformat(), "days": a.days,
+        "first_use": min((g["start"][:10] for g in groups), default=None),
+        "meetings": len(in_range), "hours": round(total_sec / 3600, 1),
+        "active_days": len(by_day),
+        "avg_minutes": round(total_sec / 60 / len(in_range)) if in_range else 0,
+        "month_meetings": len(month), "docs": docs_total,
+        "streak_longest": longest, "streak_current": current,
+        "per_day": {d: round(v["minutes"], 1) for d, v in by_day.items()},
+        "scenes": [{"id": k, "name": tpl_names.get(k, "逐字稿" if k == "transcript" else k), "count": v}
+                   for k, v in sorted(scene.items(), key=lambda kv: -kv[1])],
+        "top_weekday": weekday.index(max(weekday)) if any(weekday) else None,
+        "longest": {"duration_text": longest_g["duration_text"], "start": longest_g["start"]} if longest_g else None,
+        "busiest": {"date": busiest[0], "count": busiest[1]["count"]} if busiest else None,
+        "codex_runs": codex_runs, "requirements": req_count,
+    })
 
 
 # ---------- 流水线 ----------
@@ -508,7 +654,8 @@ def cmd_run(a):
                 record(tid, name, title, url)
 
         job.update(status="done", title=made[0]["title"], doc_url=made[0]["doc_url"],
-                   minute_url=minute_url or None, docs=docs)
+                   minute_url=minute_url or None, docs=docs, opened=False,
+                   finished=dt.datetime.now().isoformat(timespec="seconds"))
         out({"done": True, "docs": made, "minute_url": minute_url})
         return 0
     except Exception as e:
@@ -546,9 +693,18 @@ def main():
     p.add_argument("--local-model", default="qwen3:8b")
     p.add_argument("--whisper-model", default="~/Downloads/ggml-small-q5_1.bin")
     p.add_argument("--no-publish", action="store_true", help="只生成 doc.md，不写飞书（调试用）")
+    p = sub.add_parser("template")
+    p.add_argument("action", choices=["save", "reset", "delete", "duplicate"])
+    p.add_argument("--id", default="")
+    p = sub.add_parser("mark-opened")
+    p.add_argument("--group", required=True)
+    p = sub.add_parser("stats")
+    p.add_argument("--days", type=int, default=182)
+    sub.add_parser("account")
     a = ap.parse_args()
     try:
-        return {"import": cmd_import, "list": cmd_list, "run": cmd_run}[a.cmd](a) or 0
+        return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
+                "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})
         return 1

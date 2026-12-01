@@ -1,9 +1,8 @@
 ---
 id: interview
 name: 访谈记录
-icon: quote.bubble
-scenario: meeting
-needs_speakers: true
+desc: 观点、痛点、原话
+icon: bubble.left
 doc_title: "{date} 访谈｜{topic}"
 ---
 你是用户研究员。根据逐字稿整理访谈记录，区分采访者和受访者：

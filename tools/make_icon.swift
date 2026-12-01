@@ -18,8 +18,11 @@ let colorways: [String: Colorway] = [
 ]
 let glyphs = ["barslines", "docwave", "bean"]
 
+/// 线条端头：方头（用户要求 logo 不要太圆润）
+var lineCap: CGLineCap = .square
+
 func stroke(_ ctx: CGContext, _ a: CGPoint, _ b: CGPoint, _ w: CGFloat, _ color: CGColor) {
-    ctx.setStrokeColor(color); ctx.setLineWidth(w); ctx.setLineCap(.round)
+    ctx.setStrokeColor(color); ctx.setLineWidth(w); ctx.setLineCap(lineCap)
     ctx.move(to: a); ctx.addLine(to: b); ctx.strokePath()
 }
 

@@ -1,9 +1,8 @@
 ---
 id: meeting
 name: 会议纪要
-icon: person.3
-scenario: meeting
-needs_speakers: true
+desc: 结论、决策、待办
+icon: person.2
 doc_title: "{date} 会议纪要｜{topic}"
 ---
 你是会议记录员。根据逐字稿写一份会议纪要，结构如下（某部分没有内容就写“无”，不要编造）：
