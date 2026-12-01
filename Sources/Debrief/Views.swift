@@ -215,21 +215,45 @@ struct IdleSection: View {
                     .background(.quinary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .padding(.horizontal, 8).padding(.top, 4)
             }
-            Button(action: model.requestRun) {
-                Text(model.buttonTitle)
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-            }
-            .nativeButton(prominent: true)
-            .tint(.accentColor)
-            .controlSize(.large)
-            .buttonBorderShape(.capsule)
-            .disabled(!model.canStart)
-            .keyboardShortcut(.defaultAction)
-            .padding(.horizontal, 8).padding(.top, 10)
+            GenerateRow(model: model)
             Text(model.hint).font(.system(size: 11)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity).padding(.top, 7).padding(.bottom, 3)
         }
+    }
+}
+
+/// 主操作“生成飞书文档”：做成和场景一样的一行——蓝色圆形图标 + 文字，右边提示回车。
+/// 常驻浅灰底，看得出是可以点的；不可用时图标变灰、文字变淡。
+struct GenerateRow: View {
+    @ObservedObject var model: AppModel
+    @StateObject private var hover = Flag()
+
+    var body: some View {
+        let enabled = model.canStart
+        Button(action: model.requestRun) {
+            HStack(spacing: 9) {
+                CircleIcon(symbol: "doc.badge.plus", style: enabled ? .selected : .normal)
+                Text(model.buttonTitle).font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                Spacer(minLength: 6)
+                if enabled {
+                    Image(systemName: "return").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 6).padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(hover.on && enabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)))
+        .onHover { hover.on = $0 }
+        .disabled(!enabled)
+        .keyboardShortcut(.defaultAction)
+        .accessibilityLabel(model.buttonTitle)
+        // 和上面的补充说明输入框、分隔线左右对齐
+        .padding(.horizontal, 8).padding(.top, 8)
     }
 }
 

@@ -37,10 +37,6 @@ final class GlassHostView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
-
-    private var observers: [NSObjectProtocol] = []
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let w = window, w !== configuredWindow else { return }
@@ -49,16 +45,13 @@ final class GlassHostView: NSView {
         DispatchQueue.main.async { [weak self] in self?.configure(w) }
     }
 
-    /// 面板高度会随内容变（插拔设备、切换处理状态），每次都要重算阴影
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        refreshShadow()
-    }
-
     private func configure(_ w: NSWindow) {
         w.isOpaque = false
         w.backgroundColor = .clear
-        w.hasShadow = true
+        // 不用系统阴影：菜单栏面板的窗口阴影会在整个矩形范围内挖空，
+        // 圆角外面那一小块没有阴影，看上去是一个白色的方块（截图实测，重算阴影也没用）。
+        // 面板靠玻璃本身的描边和背景区分开，和控制中心的面板一样。
+        w.hasShadow = false
         if let root = w.contentView?.superview ?? w.contentView {
             hideSystemBackgrounds(in: root)
             root.wantsLayer = true
@@ -66,30 +59,7 @@ final class GlassHostView: NSView {
             root.layer?.cornerCurve = .continuous
             root.layer?.masksToBounds = true
         }
-        // 窗口每次弹出、改变大小时重算阴影
-        let nc = NotificationCenter.default
-        for name in [NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification,
-                     NSWindow.didChangeOcclusionStateNotification] {
-            observers.append(nc.addObserver(forName: name, object: w, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshShadow() }
-            })
-        }
-        refreshShadow()
         if !AppModel.isHeadless { PanelInspector.log(w) }
-    }
-
-    /// 系统按窗口里“画出来的形状”算阴影。玻璃和圆角裁剪是异步画的，
-    /// 早算会得到方形阴影，圆角外面就露出一块方的底色。所以等画完再算，并且稍后再补算一次。
-    private func refreshShadow() {
-        guard let w = window else { return }
-        DispatchQueue.main.async {
-            w.displayIfNeeded()
-            w.invalidateShadow()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            w.displayIfNeeded()
-            w.invalidateShadow()
-        }
     }
 
     /// 藏掉窗口自带的材质视图（不包括我们自己的玻璃）
