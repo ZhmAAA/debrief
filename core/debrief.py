@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Mini 2S 录音流水线核心（菜单栏 App 和终端共用）。
+"""Debrief 录音流水线核心（菜单栏 App 和终端共用）。
 
-  mini2s.py import --volume /Volumes/NO\\ NAME [--cleanup-days 7]
-  mini2s.py list
-  mini2s.py run --group 20261201_145658 --asr feishu|local --engine codex|local|none
+  debrief.py import --volume /Volumes/NO\\ NAME [--cleanup-days 7]
+  debrief.py list
+  debrief.py run --group 20261201_145658 --asr feishu|local --engine codex|local|none
                 --template meeting [--note ...] [--folder-token ...] ...
 
 所有输出均为 JSON；run 逐行输出进度事件（JSON Lines）。
-数据目录：$MINI2S_HOME（默认 ~/Mini2S）
+数据目录：$DEBRIEF_HOME（默认 ~/Debrief；旧版的 ~/Mini2S 会在首次运行时自动改名过来）
   recordings/<设备文件夹>/<片段>.wav   从设备导入的原始录音
   jobs/<group_id>/                       合并音频、逐字稿、整理结果、job.json
   templates/                             用户自定义模板（同名覆盖内置）
@@ -17,7 +17,8 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HOME = Path(os.environ.get("MINI2S_HOME", Path.home() / "Mini2S"))
+LEGACY_HOME = Path.home() / "Mini2S"  # 改名前的数据目录
+HOME = Path(os.environ.get("DEBRIEF_HOME") or os.environ.get("MINI2S_HOME") or Path.home() / "Debrief")
 REC, JOBS, USER_TPL = HOME / "recordings", HOME / "jobs", HOME / "templates"
 STATE = HOME / "state.json"
 GAP_SECONDS = 10 * 60  # 同一次开机内，间隔不超过 10 分钟的片段视为同一场录音
@@ -324,7 +325,7 @@ def merge_audio(group, job, kind):
 def asr_feishu(group, job, a):
     audio = merge_audio(group, job, "m4a")
     stage("upload", "start")
-    name = f"Mini2S_{group['id']}.m4a"
+    name = f"Debrief_{group['id']}.m4a"
     up = ["drive", "+upload", "--file", audio.name, "--name", name]
     if a.folder_token:
         up += ["--folder-token", a.folder_token]
@@ -516,7 +517,16 @@ def cmd_run(a):
         return 1
 
 
+def migrate_legacy_home():
+    """改名前数据在 ~/Mini2S。新目录还不存在时整体改名过来；两个都在时不动，避免覆盖。"""
+    if os.environ.get("DEBRIEF_HOME") or os.environ.get("MINI2S_HOME"):
+        return
+    if LEGACY_HOME.is_dir() and not HOME.exists():
+        LEGACY_HOME.rename(HOME)
+
+
 def main():
+    migrate_legacy_home()
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("import")

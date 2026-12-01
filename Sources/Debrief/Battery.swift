@@ -18,7 +18,7 @@ final class BatteryMonitor: ObservableObject {
     private var loading = false
 
     /// 蓝牙设备名里包含这个关键词就认为是 Mini 2S（实际名字形如 "DJI Mic Mini 2S TX-xxxxxx"）。
-    /// 可用 `defaults write local.mini2s.menubar batteryDeviceName <关键词>` 修改。
+    /// 可用 `defaults write local.debrief.menubar batteryDeviceName <关键词>` 修改。
     private var keyword: String {
         UserDefaults.standard.string(forKey: "batteryDeviceName") ?? "Mic Mini"
     }

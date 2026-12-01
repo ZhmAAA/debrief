@@ -1,17 +1,17 @@
 #!/bin/bash
-# 构建 Mini2S.app（不需要 Xcode，只要命令行工具）。用法：./build.sh [--install]
+# 构建 Debrief.app（不需要 Xcode，只要命令行工具）。用法：./build.sh [--install]
 set -euo pipefail
 cd "$(dirname "$0")"
 
 swift build -c release 2>&1 | grep -vE "^\[|Compiling|Build complete|Building for" || true
-BIN=".build/release/Mini2SBar"
+BIN=".build/release/Debrief"
 [ -x "$BIN" ] || { echo "构建失败"; exit 1; }
 
-APP="build/Mini2S.app"
+APP="build/Debrief.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/core"
-cp "$BIN" "$APP/Contents/MacOS/Mini2S"
-cp core/mini2s.py "$APP/Contents/Resources/core/"
+cp "$BIN" "$APP/Contents/MacOS/Debrief"
+cp core/debrief.py "$APP/Contents/Resources/core/"
 cp -R core/templates "$APP/Contents/Resources/core/"
 # App 图标：改了 tools/make_icon.swift 后删掉 Resources/AppIcon.icns 即可重新生成
 if [ ! -f Resources/AppIcon.icns ]; then
@@ -26,13 +26,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Mini2S</string>
-  <key>CFBundleDisplayName</key><string>Mini 2S 录音</string>
-  <key>CFBundleIdentifier</key><string>local.mini2s.menubar</string>
-  <key>CFBundleExecutable</key><string>Mini2S</string>
+  <key>CFBundleName</key><string>Debrief</string>
+  <key>CFBundleDisplayName</key><string>Debrief</string>
+  <key>CFBundleIdentifier</key><string>local.debrief.menubar</string>
+  <key>CFBundleExecutable</key><string>Debrief</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
@@ -46,10 +46,13 @@ codesign --force --sign - "$APP" >/dev/null 2>&1
 echo "已生成 $PWD/$APP"
 
 if [ "${1:-}" = "--install" ]; then
+  pkill -x Debrief 2>/dev/null || true
+  rm -rf "$HOME/Applications/Debrief.app"
+  # 旧名字 Mini2S 的版本：先退出并删掉，数据和设置会在新版首次启动时自动迁移
   pkill -x Mini2S 2>/dev/null || true
   rm -rf "$HOME/Applications/Mini2S.app"
   mkdir -p "$HOME/Applications"
   cp -R "$APP" "$HOME/Applications/"
-  open "$HOME/Applications/Mini2S.app"
-  echo "已安装并启动：~/Applications/Mini2S.app"
+  open "$HOME/Applications/Debrief.app"
+  echo "已安装并启动：~/Applications/Debrief.app"
 fi

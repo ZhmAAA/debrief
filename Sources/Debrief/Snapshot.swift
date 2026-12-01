@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 调试用：`Mini2S --snapshot <目录>` 把各个界面状态渲染成 PNG（不需要屏幕录制权限）。
+/// 调试用：`Debrief --snapshot <目录>` 把各个界面状态渲染成 PNG（不需要屏幕录制权限）。
 @MainActor
 enum Snapshot {
     static var directory: String? {

@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - 与 core/mini2s.py 对应的数据结构
+// MARK: - 与 core/debrief.py 对应的数据结构
 
 struct Segment: Codable, Hashable {
     let name: String
@@ -104,10 +104,10 @@ struct RunEvent: Codable {
 
 enum Core {
     static var scriptURL: URL {
-        if let dev = ProcessInfo.processInfo.environment["MINI2S_CORE"] {
+        if let dev = ProcessInfo.processInfo.environment["DEBRIEF_CORE"] {
             return URL(fileURLWithPath: dev)
         }
-        return Bundle.main.resourceURL!.appendingPathComponent("core/mini2s.py")
+        return Bundle.main.resourceURL!.appendingPathComponent("core/debrief.py")
     }
 
     private static func makeProcess(_ args: [String]) -> Process {

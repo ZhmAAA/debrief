@@ -6,8 +6,6 @@ Debrief 是一个 macOS 菜单栏小工具：把录音麦克风插上电脑，�
 
 *A macOS menu bar app that turns recordings from a clip-on recorder into Feishu (Lark) docs: plug in, transcribe, summarize.*
 
-> 代码和 App 里目前还沿用早期的名字 **Mini2S**（应用名、数据目录、脚本名都是），之后会统一改成 Debrief。
-
 <p>
 <img src="design/panel-light.png" width="270" alt="选择录音、场景和方式">
 <img src="design/panel-running.png" width="270" alt="处理进度">
@@ -44,7 +42,7 @@ Debrief 是一个 macOS 菜单栏小工具：把录音麦克风插上电脑，�
 ## 构建与安装
 
 ```bash
-./build.sh            # 生成 build/Mini2S.app
+./build.sh            # 生成 build/Debrief.app
 ./build.sh --install  # 安装到 ~/Applications 并启动
 ```
 
@@ -53,7 +51,7 @@ Debrief 是一个 macOS 菜单栏小工具：把录音麦克风插上电脑，�
 ## 使用
 
 1. 启动后菜单栏会出现图标。
-2. 插上设备，新录音自动导入到 `~/Mini2S/recordings/`，导入完成后可以拔出。
+2. 插上设备，新录音自动导入到 `~/Debrief/recordings/`，导入完成后可以拔出。
 3. 点开面板，勾选录音，选择场景、转写方式和整理方式，点“生成飞书文档”。
 4. 处理过程中可以关闭面板，完成后会收到系统通知，点开就是飞书文档。
 
@@ -61,12 +59,12 @@ Debrief 是一个 macOS 菜单栏小工具：把录音麦克风插上电脑，�
 
 ## 命令行
 
-菜单栏 App 只是外壳，整条流程在 `core/mini2s.py` 里，可以单独运行：
+菜单栏 App 只是外壳，整条流程在 `core/debrief.py` 里，可以单独运行：
 
 ```bash
-python3 core/mini2s.py import --volume "/Volumes/NO NAME"
-python3 core/mini2s.py list
-python3 core/mini2s.py run --group 20261201_145658 \
+python3 core/debrief.py import --volume "/Volumes/NO NAME"
+python3 core/debrief.py list
+python3 core/debrief.py run --group 20261201_145658 \
     --asr feishu --engine codex --template meeting,requirements
 ```
 
@@ -75,10 +73,10 @@ python3 core/mini2s.py run --group 20261201_145658 \
 
 ## 数据目录
 
-默认在 `~/Mini2S/`，可以用环境变量 `MINI2S_HOME` 改到别处。
+默认在 `~/Debrief/`，可以用环境变量 `DEBRIEF_HOME` 改到别处。
 
 ```
-~/Mini2S/
+~/Debrief/
 ├── recordings/<设备文件夹>/<片段>.wav   从设备导入的原始录音
 ├── jobs/<录音编号>/                      合并后的音频、逐字稿、整理结果、job.json
 └── templates/                            自定义模板（和内置模板同名时会覆盖）
@@ -86,7 +84,7 @@ python3 core/mini2s.py run --group 20261201_145658 \
 
 ## 自定义模板
 
-在 `~/Mini2S/templates/` 里放一个 Markdown 文件即可，开头写模板信息，正文写给 AI 的要求：
+在 `~/Debrief/templates/` 里放一个 Markdown 文件即可，开头写模板信息，正文写给 AI 的要求：
 
 ```markdown
 ---
@@ -110,8 +108,8 @@ doc_title: "{date} 周会｜{topic}"
 ## 开发
 
 ```
-Sources/Mini2SBar/   SwiftUI 菜单栏 App（面板、设置、设备识别、电量、通知）
-core/mini2s.py       导入、合并、转写、整理、写入飞书的整条流程
+Sources/Debrief/     SwiftUI 菜单栏 App（面板、设置、设备识别、电量、通知）
+core/debrief.py      导入、合并、转写、整理、写入飞书的整条流程
 core/templates/      内置模板
 tools/make_icon.swift 生成 App 图标
 build.sh             打包、签名、安装
@@ -127,7 +125,9 @@ design/              图标和界面效果图
 
 ## 状态
 
-早期版本（0.2.0），个人自用的工具。
+早期版本（0.3.0），个人自用的工具。
+
+从旧名字 Mini2S 升级时：新版首次启动会把 `~/Mini2S` 改名为 `~/Debrief`，并拷贝原来的设置。系统通知需要重新允许一次；如果之前开了“登录时自动启动”，需要在设置里重新打开。
 
 - 只在一台设备上测试过。
 - “本地模型整理”这条路还没有充分测试。

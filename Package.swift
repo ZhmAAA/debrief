@@ -2,9 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "Mini2SBar",
+    name: "Debrief",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "Mini2SBar", path: "Sources/Mini2SBar")
+        .executableTarget(name: "Debrief", path: "Sources/Debrief")
     ]
 )

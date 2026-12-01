@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct Mini2SBarApp: App {
+struct DebriefApp: App {
     @ObservedObject private var model = AppModel.shared
 
     init() {

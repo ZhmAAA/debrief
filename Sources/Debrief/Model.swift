@@ -75,6 +75,7 @@ final class AppModel: NSObject, ObservableObject {
     private var canNotify: Bool { Bundle.main.bundleIdentifier != nil }
 
     override init() {
+        Self.migrateLegacySettings()
         let d = UserDefaults.standard
         let saved = (d.string(forKey: "scenarios") ?? "meeting").split(separator: ",").map(String.init)
         scenarios = Set(saved.filter { id in Scenario.all.contains { $0.id == id } })
@@ -82,6 +83,20 @@ final class AppModel: NSObject, ObservableObject {
         asr = d.string(forKey: "asr") ?? "feishu"
         engine = d.string(forKey: "engine") ?? "codex"
         super.init()
+    }
+
+    /// 改名前的 App 标识是 local.mini2s.menubar。首次以 Debrief 启动时把旧设置拷过来，只做一次。
+    private static func migrateLegacySettings() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: "migratedFromMini2S"),
+              let old = UserDefaults(suiteName: "local.mini2s.menubar") else { return }
+        let keys = ["scenarios", "chosenTemplate", "asr", "engine", "template", "folderToken",
+                    "codexModel", "codexEffort", "localURL", "localModel", "whisperModel",
+                    "cleanupDevice", "batteryDeviceName"]
+        for key in keys where d.object(forKey: key) == nil {
+            if let value = old.object(forKey: key) { d.set(value, forKey: key) }
+        }
+        d.set(true, forKey: "migratedFromMini2S")
     }
 
     private func setting(_ key: String, _ fallback: String) -> String {
@@ -306,7 +321,7 @@ final class AppModel: NSObject, ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    /// 调试用：`Mini2S --autorun [--no-publish]` 按当前设置处理所有未完成的录音，把进度打印到终端后退出。
+    /// 调试用：`Debrief --autorun [--no-publish]` 按当前设置处理所有未完成的录音，把进度打印到终端后退出。
     private func autorun() async {
         if CommandLine.arguments.contains("--all") { selected = Set(groups.map(\.id)) }
         else { selected = Set(groups.filter { !$0.isDone }.map(\.id)) }

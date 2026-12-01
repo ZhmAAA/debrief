@@ -562,7 +562,7 @@ struct SettingsView: View {
                 LabeledContent("本地录音库") {
                     Button("在访达中显示") {
                         NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
-                            .appendingPathComponent("Mini2S"))
+                            .appendingPathComponent("Debrief"))
                     }
                 }
             }
