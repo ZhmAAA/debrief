@@ -216,8 +216,7 @@ struct IdleSection: View {
                     .padding(.horizontal, 8).padding(.top, 4)
             }
             GenerateRow(model: model)
-            Text(model.hint).font(.system(size: 11)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).padding(.top, 7).padding(.bottom, 3)
+                .padding(.bottom, 4)
         }
     }
 }
