@@ -13,7 +13,7 @@
   templates/                             用户自定义模板（同名覆盖内置）
 """
 import argparse, contextlib, datetime as dt, fcntl, hashlib, json, os, re, shutil, signal, struct
-import subprocess, sys, time
+import subprocess, sys, tempfile, time
 import urllib.request
 from pathlib import Path
 
@@ -188,6 +188,23 @@ def seg_start(name):
     return dt.datetime.strptime(m.group(3) + m.group(4), "%Y%m%d%H%M%S") if m else None
 
 
+VARIANT_RANK = {"orig": 0, "": 1, "edit": 2}  # 同一段录音有多个版本时，优先用原始文件
+
+
+def seg_identity(name):
+    """一段录音的身份和版本：((TX, MIC, 时间, 另存标记), "orig"/"edit"/"")。
+
+    设备可以把同一段录音存成原始（_orig）和处理后（_edit）两份，它们是同一段；
+    导入时遇到同名不同内容会另存为 …_<数字>.wav，那是不同的录音，另存标记把它们区分开。"""
+    m = SEG_RE.match(name)
+    if not m:
+        return None, ""
+    parts = (m.group(5) or "").lower().split("_") if m.group(5) else []
+    variant = parts[0] if parts and parts[0] in ("orig", "edit") else ""
+    extra = "_".join(parts[1:] if variant else parts)
+    return (m.group(1), m.group(2), m.group(3) + m.group(4), extra), variant
+
+
 def fmt_dur(sec):
     sec = int(round(sec))
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
@@ -318,9 +335,24 @@ def cmd_import(a):
     state = load_json(STATE, {})
     hidden = hidden_keys(state)
     known = state.get("imported") or {}
+    local_orig = {}  # 每个设备文件夹在本机已有原始版本（_orig）的录音身份
+
+    def has_local_orig(session, ident):
+        if session not in local_orig:
+            d = REC / session
+            local_orig[session] = {seg_identity(f.name)[0] for f in d.glob("*.wav")
+                                   if seg_identity(f.name)[1] == "orig"} if d.is_dir() else set()
+        return ident in local_orig[session]
+
     for session, name, src in segments:
         key = f"{session}/{name}"
         if key in hidden:  # 用户从列表移除过的录音，不再导入
+            skipped += 1
+            continue
+        ident, variant = seg_identity(name)
+        if variant != "orig" and has_local_orig(session, ident):
+            # 本机已经有这段的原始文件（设备上的原始文件可能已被清理，只剩处理后的版本）：
+            # 同一段录音，不再导入第二份，也不删设备上这份（内容和本机那份不同，没法比对）
             skipped += 1
             continue
         try:
@@ -357,6 +389,9 @@ def cmd_import(a):
             if sdir.is_dir() and SESSION_RE.match(sdir.name) and not any(
                     p for p in sdir.iterdir() if not p.name.startswith(".")):
                 shutil.rmtree(sdir, ignore_errors=True)
+        # 删文件改的是设备上的 FAT32：先把改动写进设备，面板才会说“可以拔出”，
+        # 否则马上拔掉可能弄坏设备上剩下的录音
+        os.sync()
     out({"imported": imported, "skipped": skipped, "cleaned": cleaned,
          "total": imported + skipped, "unknown": unknown, "errors": errors[:5]})
 
@@ -409,10 +444,18 @@ def library_groups():
     for sdir in sorted(REC.iterdir()):
         if not sdir.is_dir():
             continue
-        segs = []
+        best = {}  # 录音身份 → (版本优先级, 文件)：同一段既有 _orig 又有 _edit 时只用一份
         for f in sorted(sdir.glob("*.wav")):
             if f"{sdir.name}/{f.name}" in hidden:
                 continue
+            ident, variant = seg_identity(f.name)
+            if ident is None:
+                continue
+            rank = VARIANT_RANK[variant]
+            if ident not in best or rank < best[ident][0]:
+                best[ident] = (rank, f)
+        segs = []
+        for _, f in best.values():
             st = seg_start(f.name)
             if st:
                 segs.append({"name": f.name, "path": str(f), "start": st,
@@ -798,10 +841,12 @@ def asr_feishu(group, job, a):
 def asr_local(group, job, a):
     audio = merge_audio(group, job, "wav16k")
     stage("transcribe", "start", msg="本地 whisper 转写中")
+    if not a.whisper_model:
+        raise RuntimeError("还没设置本地转写的模型文件：请在 设置 › 服务 › 本地 里填写 ggml 模型文件的路径。")
     model = os.path.expanduser(a.whisper_model)
     if not Path(model).exists():
         raise RuntimeError(f"找不到 whisper 模型：{model}（可在设置里修改）")
-    code, _, err = run_cmd(["whisper-cli", "-m", model, "-l", "zh", "-oj", "-sns",
+    code, _, err = run_cmd(["whisper-cli", "-m", model, "-l", a.whisper_lang or "auto", "-oj", "-sns",
                             "-of", str(job.dir / "whisper"), "-f", str(audio)], timeout=4 * 3600)
     if code:
         raise RuntimeError("whisper 转写失败：" + err.strip()[-300:])
@@ -814,15 +859,47 @@ def asr_local(group, job, a):
     return "（本地转写，未区分说话人）\n\n" + "\n".join(lines), ""
 
 
+# 整理只需要读写文字。逐字稿是会议里任何人说的话，不能让它借 Codex 去跑命令、读电脑里的文件、
+# 调用用户装的插件（邮箱、浏览器、电脑操控等），所以这些能力全部关掉。
+CODEX_TOOL_FEATURES = ["shell_tool", "unified_exec", "apps", "plugins", "browser_use",
+                       "browser_use_external", "computer_use", "in_app_browser",
+                       "web_search_request", "standalone_web_search"]
+_codex_features = None
+
+
+def codex_disable_flags():
+    """只关这台 Codex 认识的功能（不认识的名字 Codex 会直接报错）。"""
+    global _codex_features
+    if _codex_features is None:
+        try:
+            code, so, _ = run_cmd(["codex", "features", "list"], timeout=20)
+            _codex_features = {line.split()[0] for line in so.splitlines() if line.strip()} if code == 0 else set()
+        except RuntimeError:
+            _codex_features = set()
+    flags = []
+    for f in CODEX_TOOL_FEATURES:
+        if f in _codex_features:
+            flags += ["--disable", f]
+    return flags
+
+
 def run_codex(prompt, job, a):
     o = job.dir / ".codex_out.md"
     o.unlink(missing_ok=True)
-    code, _, err = run_cmd(["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
-                            "--ephemeral", "-m", a.codex_model,
-                            "-c", f"model_reasoning_effort={a.codex_effort}",
-                            "-o", str(o), "-"], cwd=job.dir, input=prompt, timeout=1800)
+    # 不读用户的 config.toml（里面的 MCP 服务器、插件、规则都不加载），在一个空目录里跑
+    args = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
+            "--ignore-user-config", "--ignore-rules", *codex_disable_flags(),
+            "-c", f"model_reasoning_effort={a.codex_effort}"]
+    if a.codex_model:  # 留空：用 Codex 自带的默认模型
+        args += ["-m", a.codex_model]
+    with tempfile.TemporaryDirectory(prefix="debrief-codex-") as empty:
+        code, _, err = run_cmd(args + ["-o", str(o), "-"], cwd=empty, input=prompt, timeout=1800)
     if code or not o.exists():
         msg = "\n".join(l for l in err.splitlines() if "ERROR" in l) or err.strip()[-300:]
+        if "model" in msg.lower() and ("not supported" in msg.lower() or "not_found" in msg.lower()
+                                       or "not found" in msg.lower()):
+            raise RuntimeError("Codex 不支持当前模型：请在 设置 › 服务 › Codex 里换一个你的账号能用的模型。"
+                               + msg[:200])
         raise RuntimeError("Codex 处理失败：" + msg[:400])
     return o.read_text()
 
@@ -857,11 +934,27 @@ def ai_process(transcript, tpl, group, job, a, stage_id):
             notes.append(llm("提取以下逐字稿片段的要点，保留关键原话与时间戳，不要编造：\n" + c, job, a))
         body = "\n\n".join(notes)
     prompt = "\n\n".join(filter(None, head + ["逐字稿：\n<<<\n" + body + "\n>>>"]))
-    raw = llm(prompt, job, a).strip()
-    first, _, rest = raw.partition("\n")
-    if first.startswith("TOPIC:"):
-        return first[len("TOPIC:"):].strip(" ：:"), rest.strip()
-    return "", raw
+    return split_topic(llm(prompt, job, a))
+
+
+TOPIC_RE = re.compile(r"^[\s>*_`#-]*topic\s*[:：]\s*(.+?)\s*$", re.I)
+
+
+def split_topic(raw):
+    """从 AI 输出里取出主题行。容忍全角冒号、加粗、标题符号、外面包了代码块等写法，
+    只在开头几行里找；找不到就没有主题，正文原样保留。"""
+    text = raw.strip()
+    fence = re.match(r"^```[^\n]*\n(.*?)\n?```\s*$", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    lines = text.splitlines()
+    for i, line in enumerate(lines[:3]):
+        m = TOPIC_RE.match(line)
+        if m:
+            topic = m.group(1).strip(" ：:*_`「」\"'")
+            rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
+            return topic[:40], rest
+    return "", text
 
 
 def publish_doc(job, a, title, text, fname):
@@ -1078,10 +1171,12 @@ def cmd_doctor(a):
             add("codex", "Codex 登录", ok, "已登录" if ok else "未登录", "在终端运行 codex login")
 
     if a.asr == "local":
-        model = Path(os.path.expanduser(a.whisper_model))
+        model = Path(os.path.expanduser(a.whisper_model)) if a.whisper_model else None
+        have_model = bool(model and model.is_file())
         have_cli = shutil.which("whisper-cli")
-        add("whisper", "本地转写（whisper.cpp）", have_cli and model.exists(),
-            "已就绪" if have_cli and model.exists() else ("没有找到 whisper-cli" if not have_cli else f"找不到模型文件 {model}"),
+        detail = ("已就绪" if have_cli and have_model else "没有找到 whisper-cli" if not have_cli
+                  else "还没设置模型文件" if model is None else f"找不到模型文件 {model}")
+        add("whisper", "本地转写（whisper.cpp）", bool(have_cli and have_model), detail,
             "在终端运行 brew install whisper-cpp" if not have_cli else "在设置 › 服务里填写正确的转写模型文件路径")
 
     if a.engine == "local":
@@ -1120,11 +1215,12 @@ def main():
     p.add_argument("--template", default="meeting")
     p.add_argument("--note", default="")
     p.add_argument("--folder-token", default="")
-    p.add_argument("--codex-model", default="gpt-6.1-sol")
+    p.add_argument("--codex-model", default="", help="留空用 Codex 自带的默认模型")
     p.add_argument("--codex-effort", default="medium")
     p.add_argument("--local-url", default="http://localhost:11434/v1")
     p.add_argument("--local-model", default="qwen3:8b")
-    p.add_argument("--whisper-model", default="~/Downloads/ggml-small-q5_1.bin")
+    p.add_argument("--whisper-model", default="", help="whisper.cpp 的 ggml 模型文件路径")
+    p.add_argument("--whisper-lang", default="zh", help="本地转写的语言，auto 为自动识别")
     p.add_argument("--no-publish", action="store_true", help="只生成 doc.md，不写飞书（调试用）")
     p.add_argument("--force", action="store_true", help="已经生成过的场景也重新整理、重新生成文档")
     p = sub.add_parser("template")
@@ -1143,7 +1239,7 @@ def main():
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
     p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
     p.add_argument("--local-url", default="http://localhost:11434/v1")
-    p.add_argument("--whisper-model", default="~/Downloads/ggml-small-q5_1.bin")
+    p.add_argument("--whisper-model", default="", help="whisper.cpp 的 ggml 模型文件路径")
     a = ap.parse_args()
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
