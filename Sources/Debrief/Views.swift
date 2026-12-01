@@ -13,7 +13,8 @@ struct PanelView: View {
             case .running, .failed:
                 ProgressSection(model: model)
             case .idle:
-                if model.device == .disconnected {
+                // 录音已经在本机了：拔掉设备后照样能看列表、打开文档、接着处理
+                if model.groups.isEmpty && model.lastHidden == nil {
                     EmptyState()
                 } else {
                     IdleSection(model: model)
@@ -163,11 +164,12 @@ struct HeaderView: View {
 
     private var status: String {
         switch model.device {
-        case .disconnected: return "未连接录音设备"
+        case .disconnected: return model.groups.isEmpty ? "未连接录音设备" : "未连接 · 录音都在这台 Mac 上"
         case .importing: return "正在导入录音…"
         case let .connected(new, total):
             if new > 0 { return "已连接 · 新导入 \(new) 段录音，可以拔出" }
             return total > 0 ? "已连接 · 录音已同步，可以拔出" : "已连接 · 设备里没有录音"
+        case let .attention(message): return "已连接 · \(message)"
         }
     }
 }
@@ -269,7 +271,7 @@ struct RecordingsList: View {
         let list = model.visibleGroups
         SectionHeader(title: "录音", trailing: list.isEmpty ? nil : "已选 \(model.selected.count)")
         if list.isEmpty {
-            Text("设备里还没有录音").font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(model.olderCount > 0 ? "没有待处理的录音" : "还没有录音").font(.system(size: 12)).foregroundStyle(.secondary)
                 .padding(.horizontal, 8).padding(.vertical, 6)
         } else {
             let rows = VStack(spacing: 0) {
@@ -288,7 +290,7 @@ struct RecordingsList: View {
                         .rotationEffect(.degrees(model.showOlder ? 90 : 0))
                     Text(model.showOlder ? "收起更早的录音" : "更早的录音")
                     Spacer()
-                    Text("\(model.olderCount) 段")
+                    Text("\(model.olderCount) 场")
                 }
                 .font(.system(size: 12)).foregroundStyle(.secondary)
                 .padding(.leading, 6)
@@ -303,7 +305,8 @@ struct RecordingRow: View {
 
     var body: some View {
         let isOn = model.selected.contains(group.id)
-        let seen = group.isDone && !group.isNew && !isOn
+        let seen = (group.isDone || group.isSilent) && !group.isNew && !isOn
+        let attention = group.isFailed || group.isChanged
         HStack(spacing: 2) {
             MenuRow(action: { model.toggle(group) }) {
                 HStack(spacing: 9) {
@@ -311,15 +314,17 @@ struct RecordingRow: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.title).font(.system(size: 13))
                         Text(group.subtitle).font(.system(size: 11)).lineLimit(1)
-                            .foregroundStyle(group.isFailed ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                            .foregroundStyle(attention ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
                     }
                     .foregroundStyle(seen ? .secondary : .primary)
                 }
             }
-            if group.isDone { openButton }
+            .accessibilityLabel("\(group.title)，\(group.subtitle)")
+            .accessibilityAddTraits(isOn ? .isSelected : [])
+            if !group.docs.isEmpty { openButton }
         }
         .contextMenu {
-            if group.isDone {
+            if !group.docs.isEmpty {
                 ForEach(group.docs) { d in Button("打开\(d.name)") { model.open(d, of: group) } }
                 Divider()
             }
@@ -330,8 +335,8 @@ struct RecordingRow: View {
 
     private func style(_ isOn: Bool) -> CircleStyle {
         if isOn { return .selected }
-        if group.isFailed { return .failed }
-        if group.isDone { return .done }
+        if group.isFailed || group.isChanged { return .failed }
+        if group.isDone || group.isSilent { return .done }
         return .normal
     }
 
@@ -340,6 +345,7 @@ struct RecordingRow: View {
         if docs.count == 1, let d = docs.first {
             Button { model.open(d, of: group) } label: { arrow }
                 .buttonStyle(.plain).help("在飞书中打开：\(d.title)")
+                .accessibilityLabel("在飞书中打开\(d.name)")
         } else {
             Menu {
                 ForEach(docs) { d in Button(d.name) { model.open(d, of: group) } }
@@ -350,6 +356,7 @@ struct RecordingRow: View {
             } label: { arrow }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help("在飞书中打开")
+            .accessibilityLabel("在飞书中打开文档")
         }
     }
 
@@ -412,10 +419,22 @@ struct EmptyState: View {
 struct ProgressSection: View {
     @ObservedObject var model: AppModel
 
+    /// 没处理完的全是“没有说话内容”：不是出错，重试也没用
+    private var allSilent: Bool {
+        !model.batchFailures.isEmpty && model.batchFailures.allSatisfy(\.silent)
+    }
+
+    private var failureTitle: String {
+        if allSilent { return "没有说话内容" }
+        let n = model.batchFailures.filter { !$0.silent }.count
+        return n > 1 ? "\(n) 场没处理完" : "没处理完"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionHeader(title: model.phase == .failed ? "处理失败" : "正在处理",
-                          trailing: model.queueTotal > 1 ? "第 \(model.queueIndex) 段，共 \(model.queueTotal) 段" : nil)
+            SectionHeader(title: model.phase == .failed ? failureTitle : "正在处理",
+                          trailing: model.phase == .failed ? nil
+                              : (model.queueTotal > 1 ? "第 \(model.queueIndex) 场，共 \(model.queueTotal) 场" : nil))
             if let g = model.runningGroup {
                 HStack(spacing: 9) {
                     CircleIcon(symbol: "waveform", style: model.phase == .failed ? .failed : .selected)
@@ -442,13 +461,20 @@ struct ProgressSection: View {
                 .padding(.leading, 13).padding(.trailing, 8).padding(.vertical, 4)
             }
             if model.phase == .failed {
-                Text(model.errorText).font(.system(size: 11)).foregroundStyle(.red)
-                    .lineLimit(5).textSelection(.enabled)
+                Text(model.errorText).font(.system(size: 11))
+                    .foregroundStyle(allSilent ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.red))
+                    .lineLimit(6).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 8).padding(.top, 6)
                 HStack(spacing: 8) {
                     Spacer()
+                    if model.batchFailures.contains(where: \.silent) {
+                        Button("从列表移除", action: model.hideSilentFailures).nativeButton()
+                    }
                     Button("返回", action: model.dismissFailure).nativeButton()
-                    Button("重试", action: model.retry).nativeButton(prominent: true).tint(.accentColor)
+                    if !allSilent {
+                        Button("重试", action: model.retry).nativeButton(prominent: true).tint(.accentColor)
+                    }
                 }
                 .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
             } else {

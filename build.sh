@@ -3,7 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build -c release 2>&1 | grep -vE "^\[|Compiling|Build complete|Building for" || true
+LOG="$(mktemp)"
+if ! swift build -c release >"$LOG" 2>&1; then
+  # 编译失败就停下，不要把上一次留下的旧程序装上去
+  grep -E "error:" "$LOG" | head -20
+  echo "构建失败，没有安装。完整日志：$LOG"
+  exit 1
+fi
+grep -E "warning:" "$LOG" | grep -v "ld: warning" | head -5 || true
+rm -f "$LOG"
 BIN=".build/release/Debrief"
 [ -x "$BIN" ] || { echo "构建失败"; exit 1; }
 
@@ -32,7 +40,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>Debrief</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.4.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.1</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>

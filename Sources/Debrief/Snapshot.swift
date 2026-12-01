@@ -97,8 +97,20 @@ enum Snapshot {
 
         model.phase = .failed
         model.stages[3].status = .failed
-        model.errorText = "Codex 处理失败：模型暂时不可用，请稍后重试。"
+        model.batchFailures = [
+            BatchFailure(group: model.groups[0], message: "Codex 处理失败：模型暂时不可用，请稍后重试。",
+                         silent: false, stages: model.stages),
+            BatchFailure(group: model.groups[2], message: "没有识别到说话内容。", silent: true, stages: []),
+        ]
+        model.batchDone = 1
+        model.errorText = "Codex 处理失败：模型暂时不可用，请稍后重试。\n另有 1 场没处理完。\n其余 1 场已生成文档。"
         await shot(PanelView(model: model), "3-failed", dir, dark: false)
+
+        model.batchFailures = [BatchFailure(group: model.groups[2], message: "", silent: true, stages: [])]
+        model.batchDone = 0
+        model.errorText = "没有识别到说话内容，录音可能是静音或离麦克风太远，没有生成文档。"
+        await shot(PanelView(model: model), "3b-silent", dir, dark: false)
+        model.batchFailures = []
 
         model.phase = .idle
         model.groups = fakeGroups(newDone: true)
@@ -106,7 +118,10 @@ enum Snapshot {
         await both(PanelView(model: model), "4-done", dir)
 
         model.device = .disconnected
-        await shot(PanelView(model: model), "5-empty", dir, dark: false)
+        await shot(PanelView(model: model), "5-unplugged", dir, dark: false)
+
+        model.groups = []
+        await shot(PanelView(model: model), "5b-empty", dir, dark: false)
 
         model.stats = fakeStats()
         await both(UsageView(model: model).frame(width: 560), "6-usage", dir, framed: false)

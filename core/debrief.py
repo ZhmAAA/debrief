@@ -12,7 +12,8 @@
   jobs/<group_id>/                       合并音频、逐字稿、整理结果、job.json
   templates/                             用户自定义模板（同名覆盖内置）
 """
-import argparse, datetime as dt, json, os, re, shutil, struct, subprocess, sys, time
+import argparse, contextlib, datetime as dt, fcntl, hashlib, json, os, re, shutil, signal, struct
+import subprocess, sys, time
 import urllib.request
 from pathlib import Path
 
@@ -49,9 +50,30 @@ def load_json(p, default):
 
 def save_json(p, obj):
     Path(p).parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(p) + ".tmp")
+    tmp = Path(f"{p}.{os.getpid()}.tmp")  # 每个进程用自己的临时文件，避免并发写互相覆盖
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1))
     tmp.replace(p)
+
+
+@contextlib.contextmanager
+def state_lock():
+    """state.json 的读-改-写要串行：导入、从列表移除、撤销可能同时发生。"""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / ".state.lock", "w") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def update_state(fn):
+    with state_lock():
+        state = load_json(STATE, {"imported": {}})
+        state.setdefault("imported", {})
+        result = fn(state)
+        save_json(STATE, state)
+        return result
 
 
 def wav_info(path):
@@ -152,77 +174,204 @@ def fmt_dur(sec):
     return f"{s} 秒"
 
 
-def run_cmd(args, cwd=None, timeout=None):
-    r = subprocess.run(args, cwd=cwd, text=True, capture_output=True, timeout=timeout)
-    return r.returncode, r.stdout, r.stderr
+class Cancelled(Exception):
+    """用户在面板里点了取消（App 发来 SIGTERM）。"""
 
 
-def lark(*args, cwd=None):
-    code, so, se = run_cmd(["lark-cli", *args, "--as", "user"], cwd=cwd)
+TOOL_HINTS = {
+    "ffmpeg": "没有找到 ffmpeg，请先在终端运行 brew install ffmpeg",
+    "lark-cli": "没有找到飞书命令行工具 lark-cli，请先安装并登录",
+    "codex": "没有找到 Codex 命令行，请先安装并登录，或在面板里把“整理”换成别的方式",
+    "whisper-cli": "没有找到 whisper-cli，请先在终端运行 brew install whisper-cpp，或改用飞书妙记转写",
+}
+TOOL_NAMES = {"ffmpeg": "音频合并", "lark-cli": "飞书", "codex": "Codex", "whisper-cli": "本地转写"}
+CURRENT_CHILD = None  # 正在跑的子进程；取消时连同它的子进程一起停掉
+
+
+def kill_child():
+    p = CURRENT_CHILD
+    if p and p.poll() is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGTERM)
+
+
+def run_cmd(args, cwd=None, timeout=None, input=None):
+    """跑一个外部命令。子进程放在独立的进程组里，取消或超时时整组停掉，不会留下孤儿进程。"""
+    global CURRENT_CHILD
+    try:
+        p = subprocess.Popen(args, cwd=cwd, text=True, start_new_session=True,
+                             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        raise RuntimeError(TOOL_HINTS.get(args[0], f"没有找到 {args[0]}"))
+    CURRENT_CHILD = p
+    try:
+        so, se = p.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_child()
+        p.communicate()
+        name = TOOL_NAMES.get(args[0], args[0])
+        raise RuntimeError(f"{name}超过 {max(1, int(timeout // 60))} 分钟没有响应，已停止。请检查网络后重试。")
+    finally:
+        CURRENT_CHILD = None
+    return p.returncode, so, se
+
+
+def lark_error_text(raw):
+    """把 lark-cli 的报错翻译成能照着做的话。"""
+    low = raw.lower()
+    if any(k in low for k in ("access token", "access_token", "token expired", "invalid token", "unauthorized",
+                              "not logged", "auth login", "99991661", "99991663", "99991668", "99991677")):
+        return "飞书登录已过期，请在终端运行 lark-cli auth login 重新登录后重试。"
+    if any(k in low for k in ("timeout", "timed out", "connection refused", "connection reset",
+                              "network is unreachable", "no such host", "dial tcp")):
+        return "连不上飞书，请检查网络后重试。"
+    return "飞书调用失败：" + raw[:300]
+
+
+def lark(*args, cwd=None, timeout=120):
+    code, so, se = run_cmd(["lark-cli", *args, "--as", "user"], cwd=cwd, timeout=timeout)
     try:
         data = json.loads(so)
     except Exception:
-        raise RuntimeError(f"lark-cli 无法解析输出：{(so or se).strip()[:300]}")
+        raise RuntimeError(lark_error_text((so or se).strip()))
     if not data.get("ok") and not data.get("data"):
         err = data.get("error") or data
-        raise RuntimeError(f"飞书调用失败：{json.dumps(err, ensure_ascii=False)[:300]}")
+        raise RuntimeError(lark_error_text(json.dumps(err, ensure_ascii=False)))
     return data
 
 
 # ---------- 设备导入 ----------
+ROOT_SESSION = "TX_ROOT"  # 录音直接放在设备根目录时用的文件夹名
+
+
 def device_segments(volume):
-    """返回 [(session, name, path)]；同一 MIC 序号有多个版本时优先 _orig。"""
-    picked = {}
-    for sdir in sorted(Path(volume).iterdir()):
-        if not (sdir.is_dir() and SESSION_RE.match(sdir.name)):
-            continue
-        for f in sorted(sdir.iterdir()):
-            m = SEG_RE.match(f.name)
-            if not m or f.name.startswith("._"):
+    """返回 ([(session, name, path)], 认不出的 wav 数)；同一 MIC 序号有多个版本时优先 _orig。
+
+    标准布局是 TX_MIC001_日期_时间/TX01_MIC001_….wav。蓝牙直连手机时编号是 TX00，
+    文件夹命名官方没写，所以任何一层文件夹里、文件名符合规则的录音都收。"""
+    picked, unknown = {}, 0
+    vol = Path(volume)
+    places = [(ROOT_SESSION, vol)] + [(d.name, d) for d in sorted(vol.iterdir())
+                                     if d.is_dir() and not d.name.startswith(".")]
+    for session, d in places:
+        for f in sorted(d.iterdir()):
+            if f.name.startswith(".") or f.suffix.lower() != ".wav":
                 continue
-            key = (sdir.name, m.group(1), m.group(2), m.group(3) + m.group(4))
+            m = SEG_RE.match(f.name)
+            if not m:
+                unknown += 1
+                continue
+            key = (session, m.group(1), m.group(2), m.group(3) + m.group(4))
             if key not in picked or (m.group(5) or "").lower() == "orig":
-                picked[key] = (sdir.name, f.name, f)
-    return list(picked.values())
+                picked[key] = (session, f.name, f)
+    return list(picked.values()), unknown
+
+
+def same_content(a_path, b_path, chunk=65536):
+    """大小相同时再比对开头和结尾，确认真是同一段录音（设备时钟不准时文件名可能重复）。"""
+    if a_path.stat().st_size != b_path.stat().st_size:
+        return False
+    with open(a_path, "rb") as fa, open(b_path, "rb") as fb:
+        if fa.read(chunk) != fb.read(chunk):
+            return False
+        size = a_path.stat().st_size
+        fa.seek(max(0, size - chunk))
+        fb.seek(max(0, size - chunk))
+        return fa.read(chunk) == fb.read(chunk)
 
 
 def cmd_import(a):
-    state = load_json(STATE, {"imported": {}})
     imported = skipped = cleaned = 0
+    errors = []
     now = time.time()
+    try:
+        segments, unknown = device_segments(a.volume)
+    except OSError as e:
+        out({"error": f"读不到设备里的文件：{e.strerror or e}。请重新插上设备。",
+             "imported": 0, "skipped": 0, "cleaned": 0, "total": 0})
+        return 1
+    state = load_json(STATE, {})
     hidden = hidden_keys(state)
-    for session, name, src in device_segments(a.volume):
-        dst = REC / session / name
-        if f"{session}/{name}" in hidden:  # 用户从列表移除过的录音，不再导入
-            skipped += 1
-            continue
-        size = src.stat().st_size
+    known = state.get("imported") or {}
+    for session, name, src in segments:
         key = f"{session}/{name}"
-        if dst.exists() and dst.stat().st_size == size:
+        if key in hidden:  # 用户从列表移除过的录音，不再导入
             skipped += 1
-            state["imported"].setdefault(key, {"size": size, "at": now})
-            rec = state["imported"][key]
-            if a.cleanup_days and now - rec["at"] >= a.cleanup_days * 86400:
-                src.unlink()
-                cleaned += 1
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(".part")
-        shutil.copyfile(src, tmp)
-        tmp.replace(dst)
-        state["imported"][key] = {"size": size, "at": now}
-        imported += 1
+        try:
+            size = src.stat().st_size
+            rec = known.get(key) or {}
+            stored = REC / session / (rec.get("stored") or name)
+            if stored.exists() and same_content(src, stored):
+                skipped += 1
+                rec = update_state(lambda s: s["imported"].setdefault(
+                    key, {"size": size, "at": now, "stored": stored.name}))
+                # 只有确认本机那份和设备上的内容一致，才会清理设备上的文件
+                if a.cleanup_days and now - rec["at"] >= a.cleanup_days * 86400:
+                    src.unlink()
+                    cleaned += 1
+                continue
+            dst = REC / session / name
+            if dst.exists() or stored.exists():
+                # 同名但内容不同：设备时钟重复了。另存一份，不覆盖原来的录音
+                dst = dst.with_name(f"{dst.stem}_{int(now)}{dst.suffix}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_suffix(".part")
+            shutil.copyfile(src, tmp)
+            tmp.replace(dst)
+            update_state(lambda s: s["imported"].__setitem__(
+                key, {"size": size, "at": now, "stored": dst.name}))
+            imported += 1
+        except OSError as e:
+            errors.append(f"{name}：{e.strerror or e}")
+            if not Path(a.volume).exists():  # 设备被拔掉了，剩下的不用再试
+                errors.append("设备在导入途中被拔出")
+                break
     if cleaned:
         for sdir in Path(a.volume).iterdir():
             if sdir.is_dir() and SESSION_RE.match(sdir.name) and not any(
                     p for p in sdir.iterdir() if not p.name.startswith(".")):
                 shutil.rmtree(sdir, ignore_errors=True)
-    save_json(STATE, state)
     out({"imported": imported, "skipped": skipped, "cleaned": cleaned,
-         "total": imported + skipped})
+         "total": imported + skipped, "unknown": unknown, "errors": errors[:5]})
 
 
 # ---------- 分组与列表 ----------
+def fingerprint(segs):
+    """一场录音由哪些片段组成（文件名 + 大小）。后来又导入了新片段，指纹就会变。"""
+    raw = "|".join(f"{Path(s['path']).name}:{os.path.getsize(s['path'])}" for s in segs)
+    return hashlib.sha1(raw.encode()).hexdigest()[:12]
+
+
+def job_is_locked(gid):
+    """有没有进程正在处理这场录音（处理时会对 jobs/<id>/.lock 加锁）。"""
+    lock = JOBS / gid / ".lock"
+    if not lock.exists():
+        return False
+    with open(lock, "a") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+
+
+def job_view(gid, fp):
+    """给面板看的处理状态。磁盘上的 job.json 不改，只在这里换算：
+    - running 但没有进程在处理：上次被强行中断了（App 被退出、Mac 重启）→ interrupted
+    - 之前处理时的片段和现在不一样（后来又导入了新片段）→ changed"""
+    job = load_json(JOBS / gid / "job.json", None)
+    if not job:
+        return None
+    if job.get("status") == "running" and not job_is_locked(gid):
+        job["status"] = "interrupted"
+    if job.get("fingerprint") and job["fingerprint"] != fp and job.get("status") != "running":
+        job["status"] = "changed"
+    return job
+
+
 def hidden_keys(state=None):
     state = state if state is not None else load_json(STATE, {})
     return {k for keys in (state.get("hidden") or {}).values() for k in keys}
@@ -262,17 +411,18 @@ def library_groups():
     for g in groups:
         gid = g[0]["start"].strftime("%Y%m%d_%H%M%S")
         total = sum(s["duration"] for s in g)
-        job = load_json(JOBS / gid / "job.json", None)
+        fp = fingerprint(g)
         result.append({
             "id": gid,
             "start": g[0]["start"].isoformat(),
             "duration": round(total, 2),
             "duration_text": fmt_dur(total),
+            "fingerprint": fp,
             "peaks": group_peaks(g, cache),
             "segments": [{"name": s["name"], "path": s["path"],
                           "start": s["start"].isoformat(),
                           "duration": round(s["duration"], 2)} for s in g],
-            "job": job,
+            "job": job_view(gid, fp),
         })
     if cache.pop("_dirty", False):
         save_json(cache_path, cache)
@@ -386,18 +536,14 @@ def cmd_hide(a):
     if not g:
         out({"error": f"找不到录音 {a.group}"})
         return 1
-    state = load_json(STATE, {"imported": {}})
     keys = [str(Path(s["path"]).relative_to(REC)) for s in g["segments"]]
-    state.setdefault("hidden", {})[a.group] = keys
-    save_json(STATE, state)
+    update_state(lambda s: s.setdefault("hidden", {}).__setitem__(a.group, keys))
     out({"ok": True, "group": a.group, "segments": len(keys)})
     return 0
 
 
 def cmd_unhide(a):
-    state = load_json(STATE, {"imported": {}})
-    removed = (state.get("hidden") or {}).pop(a.group, None)
-    save_json(STATE, state)
+    removed = update_state(lambda s: (s.get("hidden") or {}).pop(a.group, None))
     out({"ok": removed is not None, "group": a.group})
     return 0
 
@@ -494,18 +640,53 @@ def stage(name, state, **kw):
 
 
 def merge_audio(group, job, kind):
+    """合并成一个文件。先写到 .part，完整写完才改名，中途被取消不会留下半截文件。"""
     target = job.dir / ("merged.m4a" if kind == "m4a" else "merged16k.wav")
     if target.exists():
         return target
+    part = job.dir / ("merged.part.m4a" if kind == "m4a" else "merged16k.part.wav")
     lst = job.dir / "concat.txt"
     lst.write_text("".join("file '%s'\n" % s["path"].replace("'", "'\\''")
                            for s in group["segments"]))
     codec = ["-c:a", "aac", "-b:a", "64k"] if kind == "m4a" else ["-ar", "16000", "-c:a", "pcm_s16le"]
     code, _, err = run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat",
-                            "-safe", "0", "-i", str(lst), "-ac", "1", *codec, str(target)])
+                            "-safe", "0", "-i", str(lst), "-ac", "1", *codec, str(part)])
     if code:
+        part.unlink(missing_ok=True)
         raise RuntimeError("音频合并失败：" + err.strip()[:300])
+    part.replace(target)
     return target
+
+
+def mean_volume(audio):
+    """整段的平均音量（dB）。读不出来时返回 None。"""
+    code, _, err = run_cmd(["ffmpeg", "-hide_banner", "-nostats", "-i", str(audio),
+                            "-af", "volumedetect", "-f", "null", "-"], timeout=600)
+    m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", err or "")
+    return float(m.group(1)) if m else None
+
+
+SILENT_MESSAGE = "没有识别到说话内容，录音可能是静音或离麦克风太远，没有生成文档。"
+SILENT_DB = -60.0  # 平均音量低于这个值，基本可以确定是静音，不必上传
+
+
+class Silent(Exception):
+    """录音里没有说话内容。"""
+
+
+def reset_job_cache(job):
+    """片段变了：之前合并的音频、逐字稿、妙记和草稿都作废。已生成的文档挪到 previous_docs 留底。"""
+    for p in list(job.dir.iterdir()):
+        if p.name in ("job.json", ".lock"):
+            continue
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    prev = (job.data.get("previous_docs") or []) + list((job.data.get("docs") or {}).values())
+    for k in ("docs", "minute_url", "minute_token", "file_token", "title", "doc_url", "opened"):
+        job.data.pop(k, None)
+    job.data["previous_docs"] = prev
 
 
 # whisper 在静音上常见的幻觉输出
@@ -529,39 +710,64 @@ def has_speech(transcript):
 
 
 def asr_feishu(group, job, a):
-    audio = merge_audio(group, job, "m4a")
-    stage("upload", "start")
-    name = f"Debrief_{group['id']}.m4a"
-    up = ["drive", "+upload", "--file", audio.name, "--name", name]
-    if a.folder_token:
-        up += ["--folder-token", a.folder_token]
-    ftoken = lark(*up, cwd=job.dir)["data"]["file_token"]
-    stage("upload", "done")
-    stage("transcribe", "start", msg="飞书妙记转写中")
-    minute = lark("minutes", "+upload", "--file-token", ftoken)["data"]
-    job.update(minute_url=minute["minute_url"], minute_token=minute["minute_token"])
+    """上传 → 生成妙记 → 等逐字稿。每一步的结果都记在 job.json 里，
+    中途失败或取消后重试，会从断开的地方接着做，不会重复上传、重复生成妙记。"""
+    if not job.data.get("minute_token"):
+        ftoken = job.data.get("file_token")
+        if ftoken:
+            stage("upload", "skip", msg="复用已上传的音频")
+        else:
+            audio = merge_audio(group, job, "m4a")
+            stage("upload", "start")
+            name = f"Debrief_{group['id']}.m4a"
+            up = ["drive", "+upload", "--file", audio.name, "--name", name]
+            if a.folder_token:
+                up += ["--folder-token", a.folder_token]
+            ftoken = lark(*up, cwd=job.dir, timeout=1800)["data"]["file_token"]
+            job.update(file_token=ftoken)
+            stage("upload", "done")
+        stage("transcribe", "start", msg="飞书妙记转写中")
+        minute = lark("minutes", "+upload", "--file-token", ftoken)["data"]
+        job.update(minute_url=minute["minute_url"], minute_token=minute["minute_token"])
+    else:
+        stage("upload", "skip", msg="复用已生成的妙记")
+        stage("transcribe", "start", msg="等待妙记出逐字稿")
+    token, url = job.data["minute_token"], job.data["minute_url"]
     deadline = time.time() + 3 * 3600
-    empty_tries = 0
+    empty_tries = net_errors = 0
     while True:
         code, so, se = run_cmd(["lark-cli", "minutes", "+detail", "--as", "user",
-                                "--minute-tokens", minute["minute_token"], "--transcript",
-                                "--output-dir", "minute", "--overwrite"], cwd=job.dir)
+                                "--minute-tokens", token, "--transcript",
+                                "--output-dir", "minute", "--overwrite"], cwd=job.dir, timeout=120)
         try:
             item = json.loads(so)["data"]["minutes"][0]
         except Exception:
-            raise RuntimeError("读取妙记失败：" + (so or se).strip()[:300])
+            # 网络抖一下不算失败：连续 5 分钟都读不到才放弃，重试时还能接着等这条妙记
+            net_errors += 1
+            if net_errors >= 30:
+                raise RuntimeError(lark_error_text((so or se).strip()))
+            stage("transcribe", "progress", msg="网络不稳，正在重连飞书")
+            time.sleep(10)
+            continue
+        net_errors = 0
         tf = (item.get("artifacts") or {}).get("transcript_file")
         if tf:
             text = (job.dir / tf).read_text()
             # 妙记刚就绪时逐字稿可能还是空的，多等一会儿再下结论
             if has_speech(text) or empty_tries >= 6:
-                return text, minute["minute_url"]
+                return text, url
             empty_tries += 1
             stage("transcribe", "progress", msg="等待妙记出逐字稿")
             time.sleep(10)
             continue
-        if not item.get("retryable") or time.time() > deadline:
+        if not item.get("retryable"):
+            # 妙记本身出错（比如被删了）：清掉记录，下次重新上传生成
+            job.data.pop("minute_token", None)
+            job.data.pop("minute_url", None)
+            job.update()
             raise RuntimeError("妙记生成失败：" + str(item.get("error")))
+        if time.time() > deadline:
+            raise RuntimeError("妙记 3 小时还没出结果，请稍后重试（会接着等这条妙记，不会重新上传）。")
         time.sleep(10)
 
 
@@ -571,8 +777,8 @@ def asr_local(group, job, a):
     model = os.path.expanduser(a.whisper_model)
     if not Path(model).exists():
         raise RuntimeError(f"找不到 whisper 模型：{model}（可在设置里修改）")
-    code, _, err = run_cmd(["whisper-cli", "-m", model, "-l", "zh", "-oj",
-                            "-of", str(job.dir / "whisper"), "-f", str(audio)])
+    code, _, err = run_cmd(["whisper-cli", "-m", model, "-l", "zh", "-oj", "-sns",
+                            "-of", str(job.dir / "whisper"), "-f", str(audio)], timeout=4 * 3600)
     if code:
         raise RuntimeError("whisper 转写失败：" + err.strip()[-300:])
     segs = load_json(job.dir / "whisper.json", {}).get("transcription", [])
@@ -587,12 +793,10 @@ def asr_local(group, job, a):
 def run_codex(prompt, job, a):
     o = job.dir / ".codex_out.md"
     o.unlink(missing_ok=True)
-    r = subprocess.run(["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
-                        "--ephemeral", "-m", a.codex_model,
-                        "-c", f"model_reasoning_effort={a.codex_effort}",
-                        "-o", str(o), "-"], cwd=job.dir, input=prompt, text=True,
-                       capture_output=True, timeout=1800)
-    code, err = r.returncode, r.stderr
+    code, _, err = run_cmd(["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+                            "--ephemeral", "-m", a.codex_model,
+                            "-c", f"model_reasoning_effort={a.codex_effort}",
+                            "-o", str(o), "-"], cwd=job.dir, input=prompt, timeout=1800)
     if code or not o.exists():
         msg = "\n".join(l for l in err.splitlines() if "ERROR" in l) or err.strip()[-300:]
         raise RuntimeError("Codex 处理失败：" + msg[:400])
@@ -646,6 +850,24 @@ def publish_doc(job, a, title, text, fname):
     return lark(*args, cwd=job.dir)["data"]["document"]["url"]
 
 
+class _KeepUnknown(dict):
+    """自定义文档标题里写了不认识的占位符（比如 {客户}）时原样保留，不报错。"""
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def escape_md(text, raw=False):
+    """飞书 Markdown 会把 ~ $ < 当成删除线、公式、标签。AI 写的正文只转义这几个；
+    逐字稿是原话，连 * _ [ ] 和行首的 # - + > 也转义，原样显示。"""
+    text = text.replace("\\", "\\\\") if raw else text
+    text = re.sub(r"(?<!\\)([~$])", r"\\\1", text)
+    text = re.sub(r"<(?!/?(?:b|u|i|br)\b)", r"\\<", text)
+    if raw:
+        text = re.sub(r"([*_\[\]])", r"\\\1", text)
+        text = re.sub(r"(?m)^(\s*)([#+>-])", r"\1\\\2", text)
+    return text
+
+
 def cmd_run(a):
     groups = {g["id"]: g for g in library_groups()}
     group = groups.get(a.group)
@@ -655,31 +877,55 @@ def cmd_run(a):
     tpls = load_templates()
     wanted = [t for t in a.template.split(",") if t in tpls] or [next(iter(tpls))]
     job = Job(group["id"])
-    job.update(status="running", asr=a.asr, engine=a.engine, templates=wanted, error=None)
+
+    # 同一场录音同时只能有一个进程在处理（防止重复点击、开了两个 App）
+    lock_fd = open(job.dir / ".lock", "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        out({"error": "这场录音正在处理中，请等它完成。"})
+        return 1
+
+    # App 点“取消”或退出时会发 SIGTERM：停掉正在跑的子进程，把状态记成“已取消”
+    def on_term(*_):
+        kill_child()
+        raise Cancelled()
+    signal.signal(signal.SIGTERM, on_term)
+
+    # 片段变了（后来又导入了新片段）：之前的缓存全部作废，从头处理
+    if job.data.get("fingerprint") and job.data["fingerprint"] != group["fingerprint"]:
+        reset_job_cache(job)
+    job.update(status="running", asr=a.asr, engine=a.engine, templates=wanted, error=None,
+               fingerprint=group["fingerprint"], failed_stage=None)
     docs = dict(job.data.get("docs") or {})
+    made = []
     cur = "merge"
     try:
         stage("merge", "start", msg=f"{len(group['segments'])} 段 · {group['duration_text']}")
         tfile = job.dir / f"transcript_{a.asr}.txt"
         minute_url = job.data.get("minute_url", "") if a.asr == "feishu" else ""
-        if tfile.exists() and has_speech(tfile.read_text()):  # 换场景/模板重跑：直接复用逐字稿
+        if tfile.exists():  # 之前转写过（包括判定为静音的）：直接复用，不再上传
             transcript = tfile.read_text()
             stage("merge", "done")
             stage("upload", "skip")
             stage("transcribe", "skip", msg="复用已有逐字稿")
         else:
-            merge_audio(group, job, "m4a" if a.asr == "feishu" else "wav16k")
+            audio = merge_audio(group, job, "m4a" if a.asr == "feishu" else "wav16k")
             stage("merge", "done")
             cur = "transcribe"
+            vol = mean_volume(audio)
+            if vol is not None and vol < SILENT_DB:  # 明显是静音：不上传、不转写
+                tfile.write_text("（静音，平均音量 %.0f dB）\n" % vol)
+                raise Silent()
             if a.asr == "feishu":
                 transcript, minute_url = asr_feishu(group, job, a)
             else:
                 stage("upload", "skip")
                 transcript, minute_url = asr_local(group, job, a)
-            if not has_speech(transcript):
-                raise RuntimeError("没有识别到说话内容，录音可能是静音或离麦克风太远，没有生成文档。")
             tfile.write_text(transcript)
             stage("transcribe", "done")
+        if not has_speech(transcript):
+            raise Silent()
 
         start = dt.datetime.fromisoformat(group["start"])
         engine_name = {"codex": "Codex", "local": "本地模型", "none": "未整理"}[a.engine]
@@ -692,8 +938,6 @@ def cmd_run(a):
             meta.append("整理 " + engine_name)
             return "> " + " · ".join(meta) + (f" · [妙记原文]({minute_url})" if minute_url else "")
 
-        made = []
-
         def record(tid, name, title, url):
             entry = {"template": tid, "name": name, "title": title, "doc_url": url}
             docs[tid] = entry
@@ -701,37 +945,73 @@ def cmd_run(a):
             job.update(docs=docs, minute_url=minute_url or None)
             stage("doc:" + tid, "done", title=title, doc_url=url)
 
+        def already(tid):
+            """这个场景之前已经生成过文档：续做时跳过，除非是用户主动要求重新生成。"""
+            d = docs.get(tid)
+            if d and d.get("doc_url") and not a.force:
+                stage("doc:" + tid, "skip", msg="已有文档", title=d.get("title"), doc_url=d["doc_url"])
+                return True
+            return False
+
         if a.engine == "none":
             cur = "doc:transcript"
-            stage(cur, "start", msg="写入飞书文档")
-            title = f"{start:%Y-%m-%d} 逐字稿｜{start:%H:%M} 录音"
-            url = publish_doc(job, a, title, header(None) + "\n\n## 逐字稿\n\n" + transcript + "\n",
-                              "doc_transcript.md")
-            record("transcript", "逐字稿", title, url)
+            if not already("transcript"):
+                stage(cur, "start", msg="写入飞书文档")
+                title = f"{start:%Y-%m-%d} 逐字稿｜{start:%H:%M} 录音"
+                url = publish_doc(job, a, title, header(None) + "\n\n## 逐字稿\n\n"
+                                  + escape_md(transcript, raw=True) + "\n", "doc_transcript.md")
+                record("transcript", "逐字稿", title, url)
         else:
             for tid in wanted:
                 tpl = tpls[tid]
                 name = tpl.get("name", tid)
                 cur = "doc:" + tid
-                stage(cur, "start", msg=engine_name + " 整理中")
-                topic, body = ai_process(transcript, tpl, group, job, a, cur)
+                if already(tid):
+                    continue
+                # 整理结果先存草稿：写飞书失败时重试只需重新写入，不用再让 Codex 跑一遍
+                draft_path = job.dir / f"draft_{tid}.json"
+                draft = load_json(draft_path, None)
+                key = {"engine": a.engine, "note": a.note, "prompt": tpl.get("prompt", "")}
+                if draft and draft.get("key") == key and not a.force:
+                    topic, body = draft["topic"], draft["body"]
+                    stage(cur, "progress", msg="复用已整理好的内容")
+                else:
+                    stage(cur, "start", msg=engine_name + " 整理中")
+                    topic, body = ai_process(transcript, tpl, group, job, a, cur)
+                    save_json(draft_path, {"key": key, "topic": topic, "body": body})
                 (job.dir / f"{tid}.md").write_text(body)
                 topic = topic or f"{start:%H:%M} 录音"
-                title = tpl.get("doc_title", "{date} {topic}").format(date=f"{start:%Y-%m-%d}", topic=topic)
-                body = re.sub(r"<(?!/?(?:b|u|i|br)\b)", r"\\<", body)
+                title = tpl.get("doc_title", "{date} {topic}").format_map(
+                    _KeepUnknown(date=f"{start:%Y-%m-%d}", topic=topic))
                 stage(cur, "progress", msg="写入飞书文档")
-                url = publish_doc(job, a, title, header(name) + "\n\n" + body + "\n", f"doc_{tid}.md")
+                url = publish_doc(job, a, title, header(name) + "\n\n" + escape_md(body) + "\n",
+                                  f"doc_{tid}.md")
                 record(tid, name, title, url)
 
-        job.update(status="done", title=made[0]["title"], doc_url=made[0]["doc_url"],
-                   minute_url=minute_url or None, docs=docs, opened=False,
-                   finished=dt.datetime.now().isoformat(timespec="seconds"))
+        all_docs = list(docs.values())
+        first = all_docs[0] if all_docs else {}
+        extra = {"opened": False} if made else {}  # 有新文档才亮蓝点；全是跳过的保持原样
+        job.update(status="done", title=first.get("title"), doc_url=first.get("doc_url"),
+                   minute_url=minute_url or None, docs=docs,
+                   finished=dt.datetime.now().isoformat(timespec="seconds"), **extra)
         out({"done": True, "docs": made, "minute_url": minute_url})
         return 0
+    except Silent:
+        job.update(status="silent", error=SILENT_MESSAGE, failed_stage="transcribe")
+        out({"error": SILENT_MESSAGE, "silent": True, "stage": "transcribe"})
+        return 1
+    except Cancelled:
+        job.update(status="cancelled", error="已取消", failed_stage=cur)
+        out({"error": "已取消", "cancelled": True, "stage": cur})
+        return 1
     except Exception as e:
         job.update(status="failed", error=str(e), failed_stage=cur)
-        out({"error": str(e), "stage": cur})
+        out({"error": str(e), "stage": cur, "docs": made})
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        lock_fd.close()
 
 
 def migrate_legacy_home():
@@ -763,6 +1043,7 @@ def main():
     p.add_argument("--local-model", default="qwen3:8b")
     p.add_argument("--whisper-model", default="~/Downloads/ggml-small-q5_1.bin")
     p.add_argument("--no-publish", action="store_true", help="只生成 doc.md，不写飞书（调试用）")
+    p.add_argument("--force", action="store_true", help="已经生成过的场景也重新整理、重新生成文档")
     p = sub.add_parser("template")
     p.add_argument("action", choices=["save", "reset", "delete", "duplicate"])
     p.add_argument("--id", default="")

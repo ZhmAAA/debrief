@@ -7,6 +7,18 @@ enum DeviceState: Equatable {
     case disconnected
     case importing
     case connected(newCount: Int, total: Int)
+    /// 设备插着，但导入出了问题（读不到、部分文件失败、文件认不出来）
+    case attention(String)
+}
+
+/// 一批里没处理完的一场录音
+struct BatchFailure: Identifiable {
+    var id: String { group.id }
+    let group: RecordingGroup
+    let message: String
+    /// 没有说话内容：重试也没用，不算进“重试”
+    let silent: Bool
+    let stages: [StageRow]
 }
 
 enum StageStatus { case pending, running, done, skipped, failed }
@@ -64,6 +76,11 @@ final class AppModel: NSObject, ObservableObject {
     @Published var nextGroup: RecordingGroup?
     @Published var errorText = ""
     @Published var iconFrame = 0
+    /// 这一批生成的文档、没处理完的录音
+    @Published var batchDocs: [DocInfo] = []
+    @Published var batchFailures: [BatchFailure] = []
+    /// 这一批里已经处理完的场数（用于失败时的说明）
+    @Published var batchDone = 0
 
     // 设置窗口
     @Published var stats: Stats?
@@ -76,6 +93,10 @@ final class AppModel: NSObject, ObservableObject {
     private var volumeURL: URL?
     private var mediaName = ""
     private var iconTimer: Timer?
+    /// 处理期间阻止 Mac 休眠（合盖除外），长会议等妙记时不会断
+    private var activity: NSObjectProtocol?
+    /// 已经生成过、又被用户选中的录音：重新生成，而不是跳过
+    private var forceGroups: Set<String> = []
     private var canNotify: Bool { Bundle.main.bundleIdentifier != nil }
 
     override init() {
@@ -124,13 +145,18 @@ final class AppModel: NSObject, ObservableObject {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didMountNotification, object: nil)
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didUnmountNotification, object: nil)
+        // 退出 App 时把正在跑的流程停掉（流程会把状态记成“已取消”，下次可以接着做）
+        NotificationCenter.default.addObserver(self, selector: #selector(appWillTerminate),
+                                               name: NSApplication.willTerminateNotification, object: nil)
         if canNotify, !Self.isHeadless {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
             center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
             let process = UNNotificationAction(identifier: "PROCESS", title: "开始处理", options: [])
+            let retry = UNNotificationAction(identifier: "RETRY", title: "重试", options: [])
             center.setNotificationCategories([
-                UNNotificationCategory(identifier: "NEW_RECORDINGS", actions: [process], intentIdentifiers: [])
+                UNNotificationCategory(identifier: "NEW_RECORDINGS", actions: [process], intentIdentifiers: []),
+                UNNotificationCategory(identifier: "FAILED", actions: [retry], intentIdentifiers: []),
             ])
         }
         BatteryMonitor.shared.start()
@@ -144,6 +170,10 @@ final class AppModel: NSObject, ObservableObject {
 
     @objc private nonisolated func volumeChanged(_ n: Notification) {
         Task { @MainActor in await self.checkVolumes(notify: true) }
+    }
+
+    @objc private nonisolated func appWillTerminate(_ n: Notification) {
+        MainActor.assumeIsolated { process?.terminate() }
     }
 
     // MARK: 识别设备
@@ -197,10 +227,21 @@ final class AppModel: NSObject, ObservableObject {
         if defaults.bool(forKey: "cleanupDevice") { args += ["--cleanup-days", "7"] }
         let res = try? await Core.decode(ImportOutput.self, args)
         await refresh()
-        device = .connected(newCount: res?.imported ?? 0, total: res?.total ?? 0)
-        if let res, res.imported > 0 {
-            let fresh = groups.filter { !$0.isDone }.map(\.id)
-            selected = Set(fresh)
+        // 导入途中设备被拔掉：卸载事件已经把状态改成“未连接”，不要再覆盖成“已连接”
+        guard volumeURL == vol, FileManager.default.fileExists(atPath: vol.path) else { return }
+        let imported = res?.imported ?? 0
+        if let err = res?.error ?? (res == nil ? "导入失败，请重新插上设备" : nil) {
+            device = .attention(err)
+        } else if let errs = res?.errors, !errs.isEmpty {
+            device = .attention("有 \(errs.count) 个文件没导入：\(errs[0])")
+        } else if (res?.total ?? 0) == 0, let n = res?.unknown, n > 0 {
+            device = .attention("设备里有 \(n) 个录音文件认不出来")
+        } else {
+            device = .connected(newCount: imported, total: res?.total ?? 0)
+        }
+        if imported > 0 {
+            let fresh = groups.filter(\.needsWork).map(\.id)
+            if phase != .running { selected = Set(fresh) }
             if notify { notifyNewRecordings(count: fresh.count) }
         }
     }
@@ -212,7 +253,7 @@ final class AppModel: NSObject, ObservableObject {
         scenes = scenes.intersection(Set(enabledTemplates.map(\.id)))
         selected = selected.intersection(Set(groups.map(\.id)))
         if selected.isEmpty, phase == .idle {
-            selected = Set(groups.filter { !$0.isDone }.map(\.id))
+            selected = Set(groups.filter(\.needsWork).map(\.id))
         }
     }
 
@@ -221,10 +262,10 @@ final class AppModel: NSObject, ObservableObject {
     private var cutoff: Date { Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? .distantPast }
 
     var visibleGroups: [RecordingGroup] {
-        groups.filter { !$0.isDone || $0.isNew || $0.startDate >= cutoff || showOlder }
+        groups.filter { $0.needsWork || $0.isNew || $0.startDate >= cutoff || showOlder }
     }
 
-    var olderCount: Int { groups.filter { $0.isDone && !$0.isNew && $0.startDate < cutoff }.count }
+    var olderCount: Int { groups.filter { !$0.needsWork && !$0.isNew && $0.startDate < cutoff }.count }
 
     var newDocCount: Int { groups.filter(\.isNew).reduce(0) { $0 + $1.docs.count } }
 
@@ -295,21 +336,67 @@ final class AppModel: NSObject, ObservableObject {
     func startRun() {
         guard canStart else { return }
         queue = groups.filter { selected.contains($0.id) }.sorted { $0.start < $1.start }
+        // 已经生成过、又被选中的：用户想重新生成，告诉流程别跳过
+        forceGroups = Set(queue.filter(\.isDone).map(\.id))
         queueTotal = queue.count
         queueIndex = 0
         errorText = ""
+        batchDocs = []
+        batchFailures = []
+        batchDone = 0
         phase = .running
         startIconAnimation()
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .userInitiated], reason: "Debrief 正在处理录音")
+        }
         runNext()
+    }
+
+    private func endActivity() {
+        if let a = activity { ProcessInfo.processInfo.endActivity(a) }
+        activity = nil
+    }
+
+    /// 一场录音没处理完：记下来，接着处理下一场
+    private func recordFailure(_ g: RecordingGroup, _ message: String, silent: Bool, stage: String?) {
+        if let i = stages.firstIndex(where: { $0.id == stage ?? "" || $0.status == .running }) {
+            stages[i].status = .failed
+        }
+        batchFailures.append(BatchFailure(group: g, message: message, silent: silent, stages: stages))
+    }
+
+    /// 整批结束：全部成功就回到列表；有没处理完的，停在失败页说明情况
+    private func finishBatch() {
+        stopIconAnimation()
+        endActivity()
+        process = nil
+        let retryable = batchFailures.filter { !$0.silent }
+        if batchFailures.isEmpty {
+            phase = .idle
+            note = ""
+            selected = []
+        } else {
+            let first = retryable.first ?? batchFailures[0]
+            runningGroup = first.group
+            stages = first.stages
+            nextGroup = nil
+            var lines = [first.message]
+            let others = batchFailures.count - 1
+            if others > 0 { lines.append("另有 \(others) 场没处理完。") }
+            if batchDone > 0 { lines.append("其余 \(batchDone) 场已生成文档。") }
+            errorText = lines.joined(separator: "\n")
+            selected = Set(retryable.map(\.group.id))
+            phase = .failed
+        }
+        let docs = batchDocs
+        let failures = batchFailures
+        Task { await refresh(); notifyBatch(docs: docs, failures: failures) }
     }
 
     private func runNext() {
         guard !queue.isEmpty else {
-            phase = .idle
-            note = ""
-            stopIconAnimation()
-            selected = []
-            Task { await refresh(); notifyDone() }
+            finishBatch()
             return
         }
         let g = queue.removeFirst()
@@ -342,10 +429,11 @@ final class AppModel: NSObject, ObservableObject {
         let folder = setting("folderToken", "")
         if !folder.isEmpty { args += ["--folder-token", folder] }
         if CommandLine.arguments.contains("--no-publish") { args.append("--no-publish") }
+        if forceGroups.contains(g.id) { args.append("--force") }
 
         var finished = false
         process = Core.stream(args, onEvent: { [weak self] ev in
-            guard let self else { return }
+            guard let self, self.runningGroup?.id == g.id else { return }
             if let stage = ev.stage, let state = ev.state,
                let i = self.stages.firstIndex(where: { $0.id == stage }) {
                 switch state {
@@ -355,49 +443,70 @@ final class AppModel: NSObject, ObservableObject {
                 default: break
                 }
                 if let msg = ev.msg { self.stages[i].detail = msg }
+                // 这一批新生成的文档（跳过的不算），完成后通知里只打开这些
+                if state == "done", stage.hasPrefix("doc:"), let url = ev.doc_url {
+                    let tid = String(stage.dropFirst(4))
+                    let name = self.templates.first { $0.id == tid }?.name ?? "逐字稿"
+                    self.batchDocs.append(DocInfo(template: tid, name: name, title: ev.title ?? name, doc_url: url))
+                }
             }
-            if ev.done == true { finished = true }
-            if let err = ev.error {
+            if ev.done == true {
                 finished = true
-                self.fail(err, stage: ev.stage)
+                self.batchDone += 1
             }
-        }, onExit: { [weak self] code in
-            guard let self, self.phase == .running else { return }
-            if !finished { self.fail(code == 15 ? "已取消" : "流程意外退出（\(code)）", stage: nil) }
-            else { self.runNext() }
+            if let err = ev.error, ev.cancelled != true {
+                finished = true
+                self.recordFailure(g, err, silent: ev.silent == true, stage: ev.stage)
+            }
+        }, onExit: { [weak self] code, stderr in
+            guard let self, self.phase == .running, self.runningGroup?.id == g.id else { return }
+            if !finished {
+                let why = stderr.isEmpty ? "流程意外退出（\(code)）" : "流程意外退出：\(stderr)"
+                self.recordFailure(g, why, silent: false, stage: nil)
+            }
+            self.runNext()
         })
-        if process == nil { fail("无法启动处理流程（找不到 python3）", stage: nil) }
-    }
-
-    private func fail(_ message: String, stage: String?) {
-        if let i = stages.firstIndex(where: { $0.id == stage ?? "" || $0.status == .running }) {
-            stages[i].status = .failed
+        if process == nil {
+            recordFailure(g, "无法启动处理流程（找不到 /usr/bin/python3，请先安装 Xcode 命令行工具）",
+                          silent: false, stage: nil)
+            queue = []
+            finishBatch()
         }
-        errorText = message
-        queue = []
-        phase = .failed
-        stopIconAnimation()
-        Task { await refresh() }
     }
 
     func cancel() {
-        process?.terminate()
+        process?.terminate()  // 流程收到后会停掉自己的子进程，并把这场录音记成“已取消”
         process = nil
         queue = []
         phase = .idle
         stopIconAnimation()
+        endActivity()
         Task { await refresh() }
     }
 
     func dismissFailure() {
         phase = .idle
         errorText = ""
+        batchFailures = []
         Task { await refresh() }
     }
 
+    /// 只重试没处理完的那几场（不含没有说话内容的），已经成功的不会再跑
     func retry() {
+        let ids = Set(batchFailures.filter { !$0.silent }.map(\.group.id))
+        guard !ids.isEmpty else { dismissFailure(); return }
         phase = .idle
+        selected = ids
         startRun()
+    }
+
+    /// 失败页里“没有说话内容”的录音：一键从列表移除
+    func hideSilentFailures() {
+        let silent = batchFailures.filter(\.silent)
+        dismissFailure()
+        for f in silent {
+            if let g = groups.first(where: { $0.id == f.group.id }) { hide(g) }
+        }
     }
 
     // MARK: 菜单栏图标动画（处理中三根竖条跳动）
@@ -540,17 +649,37 @@ final class AppModel: NSObject, ObservableObject {
             UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
 
-    private func notifyDone() {
-        let fresh = groups.filter(\.isNew)
-        let docs = fresh.flatMap(\.docs)
-        guard canNotify, let first = docs.first else { return }
+    /// 一批处理完：有新文档就通知“已生成”，点开只打开这一批的文档；有没处理完的，说明原因并给“重试”
+    private func notifyBatch(docs: [DocInfo], failures: [BatchFailure]) {
+        guard canNotify, !Self.isHeadless, !(docs.isEmpty && failures.isEmpty) else { return }
         let c = UNMutableNotificationContent()
-        c.title = docs.count > 1 ? "已生成 \(docs.count) 篇飞书文档" : "飞书文档已生成"
-        let topics = docs.prefix(2).map { $0.title.split(separator: "｜").last.map(String.init) ?? $0.title }
-        c.body = topics.joined(separator: "、") + (docs.count > 2 ? "等" : "") + "。点按打开。"
-        c.userInfo = ["url": first.doc_url, "group": fresh.first?.id ?? ""]
+        let retryable = failures.filter { !$0.silent }
+        if !docs.isEmpty {
+            c.title = docs.count > 1 ? "已生成 \(docs.count) 篇飞书文档" : "飞书文档已生成"
+            let topics = docs.prefix(2).map { $0.title.split(separator: "｜").last.map(String.init) ?? $0.title }
+            var body = topics.joined(separator: "、") + (docs.count > 2 ? "等" : "") + "。点按打开。"
+            if !failures.isEmpty { body += "另有 \(failures.count) 场没处理完。" }
+            c.body = body
+            c.userInfo = ["urls": docs.map(\.doc_url)]
+        } else if !retryable.isEmpty {
+            c.title = retryable.count > 1 ? "有 \(retryable.count) 场录音没处理完" : "录音没处理完"
+            c.body = retryable[0].message
+            c.categoryIdentifier = "FAILED"
+        } else {
+            c.title = "录音里没有说话内容"
+            c.body = "没有生成文档。可以在面板里把这场录音从列表移除。"
+        }
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+
+    /// 点开“已生成”通知：打开这一批的文档，对应录音的蓝点消掉
+    func openBatchDocs(_ urls: [String]) {
+        for u in urls.prefix(6) { open(u) }
+        let set = Set(urls)
+        for g in groups where g.isNew && g.docs.contains(where: { set.contains($0.doc_url) }) {
+            markOpened(g)
+        }
     }
 }
 
@@ -558,10 +687,13 @@ extension AppModel: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse) async {
         let action = response.actionIdentifier
-        let url = response.notification.request.content.userInfo["url"] as? String
+        let urls = response.notification.request.content.userInfo["urls"] as? [String] ?? []
         await MainActor.run {
-            if action == "PROCESS" { self.startRun() }
-            else if url != nil { self.openAllNew() }
+            switch action {
+            case "PROCESS": if self.phase != .running { self.startRun() }
+            case "RETRY": if self.phase == .failed { self.retry() }
+            default: if !urls.isEmpty { self.openBatchDocs(urls) }
+            }
         }
     }
 

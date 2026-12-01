@@ -41,29 +41,48 @@ struct RecordingGroup: Codable, Identifiable, Hashable {
     let segments: [Segment]
     let job: JobInfo?
 
-    var startDate: Date {
+    private static let isoFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return f.date(from: start) ?? .distantPast
-    }
+        return f
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
+
+    var startDate: Date { Self.isoFormatter.date(from: start) ?? .distantPast }
 
     var title: String {
         let cal = Calendar.current
         let d = startDate
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "HH:mm"
-        let time = f.string(from: d)
+        let time = Self.timeFormatter.string(from: d)
         if cal.isDateInToday(d) { return "今天 \(time)" }
         if cal.isDateInYesterday(d) { return "昨天 \(time)" }
-        f.dateFormat = "M月d日 HH:mm"
-        return f.string(from: d)
+        return Self.dayFormatter.string(from: d)
     }
 
-    var docs: [DocInfo] { job?.status == "done" ? (job?.allDocs ?? []) : [] }
-    var isDone: Bool { !docs.isEmpty }
-    var isFailed: Bool { job?.status == "failed" }
+    private var status: String { job?.status ?? "" }
+    /// 已经生成过的文档。不管这次处理成没成功都显示，失败时之前的文档不会消失。
+    var docs: [DocInfo] { job?.allDocs ?? [] }
+    var isDone: Bool { status == "done" && !docs.isEmpty }
+    /// 处理失败、被取消或被中断（App 退出、Mac 重启），可以接着做
+    var isFailed: Bool { ["failed", "cancelled", "interrupted"].contains(status) }
+    /// 录音里没有说话内容：不会自动选中，也不会重复上传
+    var isSilent: Bool { status == "silent" }
+    /// 处理之后又导入了新片段，需要重新生成
+    var isChanged: Bool { status == "changed" }
+    /// 需要处理：导入后自动选中
+    var needsWork: Bool { !isDone && !isSilent }
     /// 刚生成、还没打开过（显示蓝点）
     var isNew: Bool { isDone && job?.opened == false }
 
@@ -72,7 +91,14 @@ struct RecordingGroup: Codable, Identifiable, Hashable {
     }
 
     var subtitle: String {
-        if isFailed { return "\(duration_text) · 上次失败，选中后重试" }
+        switch status {
+        case "failed": return "\(duration_text) · 上次失败，选中后接着处理"
+        case "cancelled": return "\(duration_text) · 已取消，选中后接着处理"
+        case "interrupted": return "\(duration_text) · 上次被中断，选中后接着处理"
+        case "silent": return "\(duration_text) · 没有说话内容"
+        case "changed": return "\(lengthText) · 有新片段，需要重新生成"
+        default: break
+        }
         if isDone { return "\(duration_text) · " + (isNew ? "" : "已生成") + docs.map(\.name).joined(separator: "、") }
         return lengthText
     }
@@ -97,10 +123,16 @@ struct ListOutput: Codable {
 }
 
 struct ImportOutput: Codable {
-    let imported: Int
-    let skipped: Int
-    let cleaned: Int
-    let total: Int
+    let imported: Int?
+    let skipped: Int?
+    let cleaned: Int?
+    let total: Int?
+    /// 认不出的 wav 文件数（命名不符合设备规则）
+    let unknown: Int?
+    /// 个别文件拷贝失败的原因
+    let errors: [String]?
+    /// 整个导入失败（比如设备读不到）
+    let error: String?
 }
 
 struct SceneCount: Codable, Hashable {
@@ -150,6 +182,8 @@ struct RunEvent: Codable {
     let docs: [DocInfo]?
     let minute_url: String?
     let error: String?
+    let silent: Bool?
+    let cancelled: Bool?
 }
 
 // MARK: - 调用 Python 核心
@@ -205,29 +239,63 @@ enum Core {
     }
 
     /// 流水线：每行一个 JSON 事件，回调在主线程。返回 Process 以便取消。
+    /// onExit 带上退出码和 stderr 的最后几行（脚本崩溃时用来显示真正的原因）。
     static func stream(_ args: [String],
                        onEvent: @escaping (RunEvent) -> Void,
-                       onExit: @escaping (Int32) -> Void) -> Process? {
+                       onExit: @escaping (Int32, String) -> Void) -> Process? {
         let p = makeProcess(args)
         let pipe = Pipe()
+        let errPipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = Pipe()
+        p.standardError = errPipe
+        let lock = NSLock()
         var buffer = Data()
-        pipe.fileHandleForReading.readabilityHandler = { h in
-            let chunk = h.availableData
-            guard !chunk.isEmpty else { return }
-            buffer.append(chunk)
+        var errTail = Data()
+
+        // 把缓冲里完整的行解析成事件；final 为 true 时连最后一行没换行的也处理
+        func drain(final: Bool) {
+            lock.lock()
+            var lines: [Data] = []
             while let nl = buffer.firstIndex(of: 0x0A) {
-                let line = buffer.subdata(in: buffer.startIndex..<nl)
+                lines.append(buffer.subdata(in: buffer.startIndex..<nl))
                 buffer.removeSubrange(buffer.startIndex...nl)
+            }
+            if final, !buffer.isEmpty { lines.append(buffer); buffer.removeAll() }
+            lock.unlock()
+            for line in lines {
                 if let ev = try? JSONDecoder().decode(RunEvent.self, from: line) {
                     DispatchQueue.main.async { onEvent(ev) }
                 }
             }
         }
+
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData
+            guard !chunk.isEmpty else { return }
+            lock.lock(); buffer.append(chunk); lock.unlock()
+            drain(final: false)
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData
+            guard !chunk.isEmpty else { return }
+            lock.lock()
+            errTail.append(chunk)
+            if errTail.count > 4000 { errTail = errTail.suffix(4000) }  // 只留最后一段，也避免管道写满卡住
+            lock.unlock()
+        }
         p.terminationHandler = { proc in
             pipe.fileHandleForReading.readabilityHandler = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onExit(proc.terminationStatus) }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            // 进程退出时管道里可能还有最后一行（往往就是 done 或 error），读完再收尾
+            let rest = pipe.fileHandleForReading.readDataToEndOfFile()
+            lock.lock(); buffer.append(rest); lock.unlock()
+            drain(final: true)
+            let errRest = errPipe.fileHandleForReading.readDataToEndOfFile()
+            lock.lock(); errTail.append(errRest); let tail = errTail; lock.unlock()
+            let text = String(decoding: tail, as: UTF8.self)
+                .split(separator: "\n").suffix(3).joined(separator: "\n")
+            let code = proc.terminationStatus
+            DispatchQueue.main.async { onExit(code, text) }
         }
         do { try p.run() } catch { return nil }
         return p
