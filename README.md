@@ -223,6 +223,10 @@ design/                图标和界面效果图
 
 问题和建议欢迎提 [Issue](https://github.com/ZhmAAA/debrief/issues)。
 
+## 作者
+
+**HuangMing** · X [@Zhm20220917](https://x.com/Zhm20220917) · GitHub [@ZhmAAA](https://github.com/ZhmAAA)
+
 ## 许可证
 
 [MIT](LICENSE)
@@ -241,3 +245,5 @@ design/                图标和界面效果图
 - Choose local transcription and a local model, and audio and text never leave your Mac; only the final doc is written to Feishu.
 
 Tested only with the **DJI Mic Mini 2S** transmitter so far. Requires macOS 14+, the Xcode Command Line Tools, `ffmpeg`, and the Feishu CLI (`@larksuite/cli`). Build with `./build.sh --install`. The UI and docs are in Chinese. MIT licensed.
+
+Made by HuangMing ([@Zhm20220917](https://x.com/Zhm20220917) on X).
