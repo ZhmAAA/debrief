@@ -563,7 +563,6 @@ struct ProgressSection: View {
                 }
                 MenuDivider()
                 HStack {
-                    Text("可以关掉面板，完成后会通知你。").font(.system(size: 11)).foregroundStyle(.secondary)
                     Spacer()
                     Button("取消", action: model.cancel).nativeButton().controlSize(.small)
                 }
