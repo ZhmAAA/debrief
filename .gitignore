@@ -1,0 +1,15 @@
+# SwiftPM / 打包产物
+.build/
+build/
+
+# 图标由 tools/make_icon.swift 生成，build.sh 会在缺失时自动重建
+Resources/AppIcon.icns
+
+# Python
+__pycache__/
+*.pyc
+
+# 调试与临时文件
+_testhome/
+.codex_out.md
+.DS_Store
