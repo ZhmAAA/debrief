@@ -1,5 +1,6 @@
 import AppKit
 import DiskArbitration
+import ServiceManagement
 import SwiftUI
 import UserNotifications
 
@@ -63,9 +64,16 @@ final class AppModel: NSObject, ObservableObject {
     // 场景（模板）、方式（记住上次选择）
     @Published var scenes: Set<String> { didSet { defaults.set(Array(scenes), forKey: "selectedScenes") } }
     @Published var disabledTemplates: Set<String> { didSet { defaults.set(Array(disabledTemplates), forKey: "disabledTemplates") } }
-    @Published var asr: String { didSet { defaults.set(asr, forKey: "asr") } }
-    @Published var engine: String { didSet { defaults.set(engine, forKey: "engine") } }
+    @Published var asr: String { didSet { defaults.set(asr, forKey: "asr"); recheckHealth() } }
+    @Published var engine: String { didSet { defaults.set(engine, forKey: "engine"); recheckHealth() } }
     @Published var note = ""
+
+    /// 依赖检查结果（按当前选的转写、整理方式）
+    @Published var health: Health?
+    /// 首次使用时在面板里问一次要不要开机自动启动
+    @Published var showLoginPrompt = false
+    /// 插上设备、导入完成后，按上次选的场景和方式自动生成
+    var autoProcess: Bool { defaults.bool(forKey: "autoProcess") }
 
     // 运行状态
     @Published var phase: Phase = .idle
@@ -160,8 +168,11 @@ final class AppModel: NSObject, ObservableObject {
             ])
         }
         BatteryMonitor.shared.start()
+        showLoginPrompt = !Self.isHeadless && !defaults.bool(forKey: "loginPromptShown")
+            && SMAppService.mainApp.status != .enabled
         Task {
             await refresh()
+            await checkHealth()
             await checkVolumes(notify: false)
             if let dir = Snapshot.directory { await Snapshot.run(model: self, dir: dir) }
             if CommandLine.arguments.contains("--autorun") { await autorun() }
@@ -242,8 +253,74 @@ final class AppModel: NSObject, ObservableObject {
         if imported > 0 {
             let fresh = groups.filter(\.needsWork).map(\.id)
             if phase != .running { selected = Set(fresh) }
-            if notify { notifyNewRecordings(count: fresh.count) }
+            guard notify else { return }
+            // 打开了“插上后自动生成”：导入完就按上次的场景和方式开始，不用点
+            if autoProcess, phase == .idle, !fresh.isEmpty {
+                await checkHealth()
+                if canStart {
+                    notifyNewRecordings(count: fresh.count, started: true)
+                    startRun()
+                    return
+                }
+                let why = healthProblems.first.map { "\($0.name)：\($0.fix)" }
+                    ?? (docsPerRecording == 0 ? "面板里还没选场景" : nil)
+                notifyNewRecordings(count: fresh.count, blocked: why)
+                return
+            }
+            notifyNewRecordings(count: fresh.count)
         }
+    }
+
+    // MARK: 依赖检查
+
+    var healthProblems: [HealthItem] { health?.problems ?? [] }
+
+    func checkHealth() async {
+        let args = ["doctor", "--asr", asr, "--engine", engine,
+                    "--local-url", setting("localURL", "http://localhost:11434/v1"),
+                    "--whisper-model", setting("whisperModel", "~/Downloads/ggml-small-q5_1.bin")]
+        if let h = try? await Core.decode(Health.self, args) { health = h }
+    }
+
+    private func recheckHealth() {
+        Task { await checkHealth() }
+    }
+
+    /// 面板里的“生成”按钮、通知里的“开始处理”：先检查一遍依赖，没问题才开始
+    func requestRun() {
+        guard phase != .running else { return }
+        Task {
+            await checkHealth()
+            if canStart { startRun() }
+        }
+    }
+
+    // MARK: 开机自动启动
+
+    /// 打开或关闭登录时启动。返回需要告诉用户的话（比如要去系统设置里允许），没有就是 nil。
+    @discardableResult
+    func setLaunchAtLogin(_ on: Bool) -> String? {
+        var failure: String?
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            failure = error.localizedDescription
+        }
+        switch SMAppService.mainApp.status {
+        case .enabled where on: return nil
+        case .notRegistered where !on: return nil
+        case .requiresApproval:
+            SMAppService.openSystemSettingsLoginItems()
+            return "需要在“系统设置 › 通用 › 登录项”里允许 Debrief"
+        default:
+            return failure.map { "没设置成功：\($0)" } ?? (on ? "没设置成功，请稍后再试" : nil)
+        }
+    }
+
+    func answerLoginPrompt(enable: Bool) {
+        defaults.set(true, forKey: "loginPromptShown")
+        showLoginPrompt = false
+        if enable { setLaunchAtLogin(true) }
     }
 
     func refresh() async {
@@ -308,9 +385,10 @@ final class AppModel: NSObject, ObservableObject {
     var activeTemplates: [TemplateInfo] { enabledTemplates.filter { scenes.contains($0.id) } }
     var docsPerRecording: Int { engine == "none" ? 1 : activeTemplates.count }
     var docCount: Int { selected.count * docsPerRecording }
-    var canStart: Bool { !selected.isEmpty && docsPerRecording > 0 && phase != .running }
+    var canStart: Bool { !selected.isEmpty && docsPerRecording > 0 && phase != .running && healthProblems.isEmpty }
 
     var buttonTitle: String {
+        if !healthProblems.isEmpty { return "先解决上面的问题" }
         if selected.isEmpty { return "先选一段录音" }
         if docsPerRecording == 0 { return "先选一个场景" }
         if engine == "none" { return docCount > 1 ? "生成 \(docCount) 篇逐字稿" : "生成逐字稿文档" }
@@ -639,12 +717,19 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: 通知
 
-    private func notifyNewRecordings(count: Int) {
-        guard canNotify, count > 0 else { return }
+    private func notifyNewRecordings(count: Int, started: Bool = false, blocked: String? = nil) {
+        guard canNotify, !Self.isHeadless, count > 0 else { return }
         let c = UNMutableNotificationContent()
+        let source = deviceName.isEmpty ? "录音设备" : deviceName
         c.title = "发现 \(count) 场新录音"
-        c.body = "已从 \(deviceName.isEmpty ? "录音设备" : deviceName) 导入，可以拔出设备。"
-        c.categoryIdentifier = "NEW_RECORDINGS"
+        if started {
+            c.body = "已从 \(source) 导入，正在自动生成飞书文档。可以拔出设备。"
+        } else if let blocked {
+            c.body = "已导入，但还不能自动生成：\(blocked)"
+        } else {
+            c.body = "已从 \(source) 导入，可以拔出设备。"
+            c.categoryIdentifier = "NEW_RECORDINGS"
+        }
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
@@ -690,7 +775,7 @@ extension AppModel: UNUserNotificationCenterDelegate {
         let urls = response.notification.request.content.userInfo["urls"] as? [String] ?? []
         await MainActor.run {
             switch action {
-            case "PROCESS": if self.phase != .running { self.startRun() }
+            case "PROCESS": self.requestRun()
             case "RETRY": if self.phase == .failed { self.retry() }
             default: if !urls.isEmpty { self.openBatchDocs(urls) }
             }

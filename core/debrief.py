@@ -26,8 +26,32 @@ GAP_SECONDS = 10 * 60  # 同一次开机内，间隔不超过 10 分钟的片段
 SESSION_RE = re.compile(r"^TX_MIC\d+_\d{8}_\d{6}$")
 SEG_RE = re.compile(r"^TX(\d+)_MIC(\d+)_(\d{8})_(\d{6})(?:_(\w+))?\.wav$", re.I)
 
-os.environ["PATH"] = ":".join([str(Path.home() / ".local/bin"), "/opt/homebrew/bin",
-                               "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+def login_shell_path():
+    """菜单栏 App 拿到的 PATH 很短，用 nvm、volta、pnpm 等装的命令行工具会找不到。
+    向用户的登录 shell 要一次完整的 PATH，缓存一天。"""
+    cache = HOME / "cache" / "shell_path.txt"
+    try:
+        if time.time() - cache.stat().st_mtime < 86400:
+            return cache.read_text().strip()
+    except OSError:
+        pass
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    try:
+        r = subprocess.run([shell, "-lic", 'printf "__DEBRIEF_PATH__%s" "$PATH"'], text=True,
+                           capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+        path = r.stdout.rsplit("__DEBRIEF_PATH__", 1)[1].strip() if "__DEBRIEF_PATH__" in r.stdout else ""
+    except Exception:
+        path = ""
+    if path:
+        with contextlib.suppress(OSError):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(path)
+    return path
+
+
+_paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+          os.environ.get("PATH", "/usr/bin:/bin"), login_shell_path()]
+os.environ["PATH"] = ":".join(dict.fromkeys(p for part in _paths for p in part.split(":") if p))
 
 COMMON_RULES = """规则：
 1. 只依据逐字稿内容，不编造；听不清或不确定的人名、数字标注（存疑）。
@@ -1014,6 +1038,65 @@ def cmd_run(a):
         lock_fd.close()
 
 
+def cmd_doctor(a):
+    """检查这次处理要用到的工具和登录状态。required 的项不通过时，App 不会开始处理，并显示 fix。"""
+    items = []
+
+    def add(iid, name, ok, detail, fix="", required=True):
+        items.append({"id": iid, "name": name, "ok": bool(ok), "detail": detail,
+                      "fix": "" if ok else fix, "required": required})
+
+    def quick(args, timeout=15):
+        try:
+            return run_cmd(args, timeout=timeout)
+        except RuntimeError as e:
+            return 1, "", str(e)
+
+    add("ffmpeg", "ffmpeg（合并音频）", shutil.which("ffmpeg"),
+        "已安装" if shutil.which("ffmpeg") else "没有找到", "在终端运行 brew install ffmpeg")
+
+    # 飞书：写文档总要用到；妙记转写也靠它
+    if not shutil.which("lark-cli"):
+        add("lark", "飞书命令行工具", False, "没有找到 lark-cli", "先安装飞书命令行工具 lark-cli，再在终端运行 lark-cli auth login")
+    else:
+        code, so, se = quick(["lark-cli", "whoami"])
+        try:
+            info = json.loads(so)
+        except Exception:
+            info = {}
+        ok = bool(info.get("available")) and info.get("tokenStatus") not in ("expired", "invalid", "missing")
+        add("lark", "飞书登录", ok, "已登录" if ok else "未登录或登录已过期",
+            "在终端运行 lark-cli auth login 重新登录")
+
+    if a.engine == "codex":
+        if not shutil.which("codex"):
+            add("codex", "Codex 命令行", False, "没有找到 codex",
+                "安装 Codex 命令行并登录，或把“整理”换成别的方式")
+        else:
+            code, so, se = quick(["codex", "login", "status"])
+            ok = code == 0 and "logged in" in (so + se).lower()
+            add("codex", "Codex 登录", ok, "已登录" if ok else "未登录", "在终端运行 codex login")
+
+    if a.asr == "local":
+        model = Path(os.path.expanduser(a.whisper_model))
+        have_cli = shutil.which("whisper-cli")
+        add("whisper", "本地转写（whisper.cpp）", have_cli and model.exists(),
+            "已就绪" if have_cli and model.exists() else ("没有找到 whisper-cli" if not have_cli else f"找不到模型文件 {model}"),
+            "在终端运行 brew install whisper-cpp" if not have_cli else "在设置 › 服务里填写正确的转写模型文件路径")
+
+    if a.engine == "local":
+        try:
+            urllib.request.urlopen(a.local_url.rstrip("/") + "/models", timeout=3)
+            ok = True
+        except Exception:
+            ok = False
+        add("local_llm", "本地模型服务", ok, "可以连接" if ok else f"连不上 {a.local_url}",
+            "先启动本地模型服务（例如 Ollama），或在设置 › 服务里改地址")
+
+    out({"ok": all(i["ok"] for i in items if i["required"]), "items": items})
+    return 0
+
+
 def migrate_legacy_home():
     """改名前数据在 ~/Mini2S。新目录还不存在时整体改名过来；两个都在时不动，避免覆盖。"""
     if os.environ.get("DEBRIEF_HOME") or os.environ.get("MINI2S_HOME"):
@@ -1056,11 +1139,16 @@ def main():
     p.add_argument("--group", required=True)
     p = sub.add_parser("unhide")
     p.add_argument("--group", required=True)
+    p = sub.add_parser("doctor")
+    p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
+    p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
+    p.add_argument("--local-url", default="http://localhost:11434/v1")
+    p.add_argument("--whisper-model", default="~/Downloads/ggml-small-q5_1.bin")
     a = ap.parse_args()
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
                 "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account,
-                "hide": cmd_hide, "unhide": cmd_unhide}[a.cmd](a) or 0
+                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})
         return 1

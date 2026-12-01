@@ -9,6 +9,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 0) {
             HeaderView(model: model)
             MenuDivider()
+            if model.showLoginPrompt && model.phase == .idle { LoginPromptBanner(model: model) }
             switch model.phase {
             case .running, .failed:
                 ProgressSection(model: model)
@@ -183,6 +184,7 @@ struct IdleSection: View {
         VStack(alignment: .leading, spacing: 0) {
             if let g = model.lastHidden { HiddenBanner(model: model, group: g) }
             else if model.newDocCount > 0 { NewDocsBanner(model: model) }
+            if !model.healthProblems.isEmpty { HealthBanner(model: model) }
             RecordingsList(model: model)
             MenuDivider()
             SectionHeader(title: "场景", trailing: "可多选")
@@ -213,7 +215,7 @@ struct IdleSection: View {
                     .background(.quinary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .padding(.horizontal, 8).padding(.top, 4)
             }
-            Button(action: model.startRun) {
+            Button(action: model.requestRun) {
                 Text(model.buttonTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .frame(maxWidth: .infinity)
@@ -244,6 +246,64 @@ struct NewDocsBanner: View {
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
+    }
+}
+
+/// 处理要用到的工具没装、没登录：说清楚缺什么、怎么解决
+struct HealthBanner: View {
+    @ObservedObject var model: AppModel
+    @StateObject private var checking = Flag()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                Text("开始之前还差一步").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if checking.on {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("重新检查") {
+                        checking.on = true
+                        Task { await model.checkHealth(); checking.on = false }
+                    }
+                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.accentColor)
+                }
+            }
+            ForEach(model.healthProblems) { p in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(p.name)：\(p.detail)").font(.system(size: 11, weight: .medium))
+                    Text(p.fix).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
+    }
+}
+
+/// 第一次打开时问一次：开机自动启动（插上设备时 Debrief 得在运行，才能自动导入）
+struct LoginPromptBanner: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("让 Debrief 开机自动启动？").font(.system(size: 12, weight: .semibold))
+            Text("插上录音设备时它得在运行，才能自动导入。").font(.system(size: 11)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Spacer()
+                Button("不用了") { model.answerLoginPrompt(enable: false) }.nativeButton().controlSize(.small)
+                Button("开机启动") { model.answerLoginPrompt(enable: true) }
+                    .nativeButton(prominent: true).tint(.accentColor).controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 2)
     }
 }
 

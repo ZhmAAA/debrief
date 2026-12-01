@@ -378,12 +378,15 @@ struct TemplateEditorView: View {
 
 final class LoginItem: ObservableObject {
     @Published var enabled = SMAppService.mainApp.status == .enabled
-    func set(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-        } catch {}
+    /// 没设置成功时告诉用户原因（比如要去系统设置里允许）
+    @Published var message: String?
+
+    @MainActor func set(_ on: Bool) {
+        message = AppModel.shared.setLaunchAtLogin(on)
         enabled = SMAppService.mainApp.status == .enabled
     }
+
+    func reload() { enabled = SMAppService.mainApp.status == .enabled }
 }
 
 struct ServicesView: View {
@@ -395,10 +398,37 @@ struct ServicesView: View {
     @AppStorage("localModel") private var localModel = "qwen3:8b"
     @AppStorage("whisperModel") private var whisperModel = "~/Downloads/ggml-small-q5_1.bin"
     @AppStorage("cleanupDevice") private var cleanupDevice = false
+    @AppStorage("autoProcess") private var autoProcess = false
     @StateObject private var login = LoginItem()
 
     var body: some View {
         Form {
+            Section {
+                Toggle(isOn: $autoProcess) {
+                    Text("插上设备后自动生成")
+                    Text("导入完成后，按面板里上次选的场景和方式直接开始，不用再点。")
+                }
+                Toggle(isOn: Binding(get: { login.enabled }, set: login.set)) {
+                    Text("登录时自动启动")
+                    Text(login.message ?? "插上设备时 Debrief 得在运行，才能自动导入。")
+                        .foregroundStyle(login.message == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange))
+                }
+                Toggle("导入满 7 天后，清理设备上的录音", isOn: $cleanupDevice)
+            } header: { Text("自动") }
+            Section {
+                ForEach(model.health?.items ?? []) { item in
+                    LabeledContent {
+                        HStack(spacing: 5) {
+                            Circle().fill(item.ok ? Color.green : Color.orange).frame(width: 6, height: 6)
+                            Text(item.detail).foregroundStyle(.secondary)
+                        }
+                    } label: {
+                        Text(item.name)
+                        if !item.ok { Text(item.fix).textSelection(.enabled) }
+                    }
+                }
+                Button("重新检查") { Task { await model.checkHealth() } }
+            } header: { Text("当前方式需要的工具") }
             Section("飞书") {
                 LabeledContent("当前账号") { AccountBadge(model: model) }
                 TextField("保存到的文件夹", text: $folderToken, prompt: Text("留空则放在云盘根目录"))
@@ -416,8 +446,6 @@ struct ServicesView: View {
                             .appendingPathComponent("Debrief"))
                     }
                 }
-                Toggle("导入满 7 天后，清理设备上的录音", isOn: $cleanupDevice)
-                Toggle("登录时自动启动", isOn: Binding(get: { login.enabled }, set: login.set))
                 TextField("模型服务地址", text: $localURL)
                 TextField("整理模型", text: $localModel)
                 TextField("转写模型文件", text: $whisperModel)
@@ -425,7 +453,11 @@ struct ServicesView: View {
         }
         .formStyle(.grouped)
         .frame(minHeight: 520)
-        .task { await model.loadAccount() }
+        .task {
+            login.reload()
+            await model.loadAccount()
+            await model.checkHealth()
+        }
     }
 }
 

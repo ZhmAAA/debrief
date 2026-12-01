@@ -171,6 +171,23 @@ struct AccountInfo: Codable {
     let error: String?
 }
 
+/// doctor 子命令：这次处理要用到的工具和登录状态
+struct HealthItem: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let ok: Bool
+    let detail: String
+    let fix: String
+    let required: Bool
+}
+
+struct Health: Codable {
+    let ok: Bool
+    let items: [HealthItem]
+    /// 会挡住处理的问题
+    var problems: [HealthItem] { items.filter { $0.required && !$0.ok } }
+}
+
 /// run 子命令逐行输出的进度事件
 struct RunEvent: Codable {
     let stage: String?

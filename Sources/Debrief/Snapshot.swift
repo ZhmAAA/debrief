@@ -82,6 +82,20 @@ enum Snapshot {
         await shot(PanelView(model: model), "1c-hidden-undo", dir, dark: false)
         model.lastHidden = nil
 
+        // 首次使用：开机启动引导 + 缺依赖提示
+        let realHealth = model.health
+        model.showLoginPrompt = true
+        model.health = Health(ok: false, items: [
+            HealthItem(id: "lark", name: "飞书登录", ok: false, detail: "未登录或登录已过期",
+                       fix: "在终端运行 lark-cli auth login 重新登录", required: true),
+            HealthItem(id: "codex", name: "Codex 登录", ok: true, detail: "已登录", fix: "", required: true),
+        ])
+        await shot(PanelView(model: model), "1d-setup", dir, dark: false)
+        await shot(ServicesView(model: model).frame(width: 560, height: 760), "8b-services-auto", dir,
+                   dark: false, framed: false)
+        model.showLoginPrompt = false
+        model.health = realHealth
+
         model.phase = .running
         model.runningGroup = model.groups.first
         model.nextGroup = model.groups[1]
