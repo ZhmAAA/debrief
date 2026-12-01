@@ -12,6 +12,7 @@ macOS 菜单栏小工具：把录音麦克风插上电脑，录音自动导入�
 [![Swift 5.9](https://img.shields.io/badge/Swift-5.9-F05138?logo=swift&logoColor=white)](Package.swift)
 [![Python 3.9 stdlib](https://img.shields.io/badge/Python-3.9%20stdlib-3776AB?logo=python&logoColor=white)](core/debrief.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![CI](https://github.com/ZhmAAA/debrief/actions/workflows/ci.yml/badge.svg)](https://github.com/ZhmAAA/debrief/actions/workflows/ci.yml)
 
 [English](#english) · [快速开始](#快速开始) · [更新日志](CHANGELOG.md)
 
@@ -208,7 +209,15 @@ design/                图标和界面效果图
 ```
 
 <details>
-<summary>调试参数和构建说明</summary>
+<summary>测试、调试参数和构建说明</summary>
+
+核心流程的单元测试只用标准库，用系统自带的 Python 跑，不联网，也不碰 `~/Debrief`：
+
+```bash
+/usr/bin/python3 -m unittest discover -s tests -v
+```
+
+每次推送到 GitHub，[CI](.github/workflows/ci.yml) 会在 macOS 26 上跑这些测试并编译打包 App，打好的 `Debrief.zip` 可以在那次运行的页面下载（临时签名，第一次打开要右键选“打开”）。
 
 直接运行 App 包里的可执行文件时可用：
 

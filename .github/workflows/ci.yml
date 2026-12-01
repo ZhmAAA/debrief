@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: 核心流程测试（系统自带 Python）
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # App 调用的是 /usr/bin/python3（macOS 自带的 3.9），测试也用它，保证用户电脑上能跑
+      - name: Python 版本
+        run: /usr/bin/python3 --version
+      - name: 语法检查
+        run: /usr/bin/python3 -m py_compile core/debrief.py
+      - name: 单元测试
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+  app:
+    name: 编译打包 App
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 工具版本
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: 编译并打包
+        run: ./build.sh
+      - name: 检查包内容
+        run: |
+          test -x build/Debrief.app/Contents/MacOS/Debrief
+          test -f build/Debrief.app/Contents/Resources/core/debrief.py
+          ls build/Debrief.app/Contents/Resources/core/templates/*.md
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Debrief.app/Contents/Info.plist
+      - name: 打成压缩包
+        run: ditto -c -k --keepParent build/Debrief.app Debrief.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Debrief-app-${{ github.sha }}
+          path: Debrief.zip
+          retention-days: 14
