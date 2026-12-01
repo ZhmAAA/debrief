@@ -145,7 +145,11 @@ def seg_start(name):
 def fmt_dur(sec):
     sec = int(round(sec))
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
-    return f"{h}小时{m}分" if h else (f"{m}分{s}秒" if m else f"{s}秒")
+    if h:
+        return f"{h} 小时 {m} 分" if m else f"{h} 小时"
+    if m:
+        return f"{m} 分钟" if s < 30 or m >= 10 else f"{m} 分 {s} 秒"
+    return f"{s} 秒"
 
 
 def run_cmd(args, cwd=None, timeout=None):
@@ -468,6 +472,26 @@ def merge_audio(group, job, kind):
     return target
 
 
+# whisper 在静音上常见的幻觉输出
+HALLUCINATION_RE = re.compile(r"字幕|訂閱|订阅|謝謝觀看|谢谢观看|Amara|請不吝|点赞|點贊")
+
+
+def has_speech(transcript):
+    """逐字稿里有没有真正的说话内容（去掉妙记的表头、关键词和 whisper 的静音幻觉）。"""
+    body = []
+    for line in transcript.splitlines()[1:]:
+        t = line.strip()
+        if not t or t == "Keywords:" or t.startswith("（本地转写"):
+            continue
+        t = re.sub(r"^\[\d+:\d+\]\s*", "", t)
+        if HALLUCINATION_RE.search(t):
+            continue
+        body.append(t)
+    text = "".join(body)
+    # 至少要有几个汉字或字母，单纯的关键词行不算
+    return len(re.findall(r"[\u4e00-\u9fffA-Za-z]", text)) >= 6
+
+
 def asr_feishu(group, job, a):
     audio = merge_audio(group, job, "m4a")
     stage("upload", "start")
@@ -481,6 +505,7 @@ def asr_feishu(group, job, a):
     minute = lark("minutes", "+upload", "--file-token", ftoken)["data"]
     job.update(minute_url=minute["minute_url"], minute_token=minute["minute_token"])
     deadline = time.time() + 3 * 3600
+    empty_tries = 0
     while True:
         code, so, se = run_cmd(["lark-cli", "minutes", "+detail", "--as", "user",
                                 "--minute-tokens", minute["minute_token"], "--transcript",
@@ -491,7 +516,14 @@ def asr_feishu(group, job, a):
             raise RuntimeError("读取妙记失败：" + (so or se).strip()[:300])
         tf = (item.get("artifacts") or {}).get("transcript_file")
         if tf:
-            return (job.dir / tf).read_text(), minute["minute_url"]
+            text = (job.dir / tf).read_text()
+            # 妙记刚就绪时逐字稿可能还是空的，多等一会儿再下结论
+            if has_speech(text) or empty_tries >= 6:
+                return text, minute["minute_url"]
+            empty_tries += 1
+            stage("transcribe", "progress", msg="等待妙记出逐字稿")
+            time.sleep(10)
+            continue
         if not item.get("retryable") or time.time() > deadline:
             raise RuntimeError("妙记生成失败：" + str(item.get("error")))
         time.sleep(10)
@@ -594,7 +626,7 @@ def cmd_run(a):
         stage("merge", "start", msg=f"{len(group['segments'])} 段 · {group['duration_text']}")
         tfile = job.dir / f"transcript_{a.asr}.txt"
         minute_url = job.data.get("minute_url", "") if a.asr == "feishu" else ""
-        if tfile.exists():  # 换场景/模板重跑：直接复用逐字稿
+        if tfile.exists() and has_speech(tfile.read_text()):  # 换场景/模板重跑：直接复用逐字稿
             transcript = tfile.read_text()
             stage("merge", "done")
             stage("upload", "skip")
@@ -608,6 +640,8 @@ def cmd_run(a):
             else:
                 stage("upload", "skip")
                 transcript, minute_url = asr_local(group, job, a)
+            if not has_speech(transcript):
+                raise RuntimeError("没有识别到说话内容，录音可能是静音或离麦克风太远，没有生成文档。")
             tfile.write_text(transcript)
             stage("transcribe", "done")
 

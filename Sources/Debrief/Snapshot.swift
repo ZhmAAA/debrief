@@ -59,6 +59,12 @@ enum Snapshot {
 
     static func run(model: AppModel, dir: String) async {
         try? await Task.sleep(for: .seconds(1))
+        // --real：只按当前真实数据渲染面板（设备、录音、场景都不造假）
+        if CommandLine.arguments.contains("--real") {
+            try? await Task.sleep(for: .seconds(2)) // 等电量/蓝牙名读完
+            await both(PanelView(model: model), "real", dir)
+            exit(0)
+        }
         let realGroups = model.groups, realDevice = model.device, realScenes = model.scenes
 
         model.deviceName = "DJI Mic Mini 2S"

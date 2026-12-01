@@ -164,7 +164,11 @@ final class AppModel: NSObject, ObservableObject {
         for v in vols where v.path.hasPrefix("/Volumes/") {
             if let name = recorderMediaName(v) { found = (v, name); break }
         }
-        guard let (vol, media) = found else {
+        // DiskArbitration 报的介质名形如 "Wireless Mic Tx Media"，去掉末尾的 Media
+        let cleanedMedia = found.map {
+            $0.1.replacingOccurrences(of: #"\s+Media$"#, with: "", options: .regularExpression)
+        }
+        guard let (vol, _) = found, let media = cleanedMedia else {
             volumeURL = nil
             device = .disconnected
             return
