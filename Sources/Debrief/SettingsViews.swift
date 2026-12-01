@@ -28,32 +28,32 @@ struct UsageView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Form {
             if let s = model.stats {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headline(s)).font(.system(size: 20, weight: .bold))
-                    if let first = s.first_use {
-                        Text("从 \(chineseDate(first)) 第一次使用 Debrief 算起")
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(headline(s)).font(.title2.weight(.bold))
+                        if let first = s.first_use {
+                            Text("从 \(chineseDate(first)) 第一次使用 Debrief 算起")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                     }
-                }
-                .padding(.horizontal, 2)
-
-                HStack(spacing: 8) {
-                    StatCard(label: "使用天数", value: "\(s.active_days)", unit: "天")
-                    StatCard(label: "平均每场", value: s.avg_minutes < 1 && s.meetings > 0 ? "<1" : "\(s.avg_minutes)", unit: "分钟")
-                    StatCard(label: "本月会议", value: "\(s.month_meetings)", unit: "场")
-                    StatCard(label: "生成文档", value: "\(s.docs)", unit: "篇")
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("每天的录音").font(.system(size: 13, weight: .semibold))
-                        Spacer()
-                        Text("最长连续 \(s.streak_longest) 天 · 当前连续 \(s.streak_current) 天")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+                    HStack(spacing: 0) {
+                        StatCell(label: "使用天数", value: "\(s.active_days)", unit: "天")
+                        Divider()
+                        StatCell(label: "平均每场", value: s.avg_minutes < 1 && s.meetings > 0 ? "<1" : "\(s.avg_minutes)", unit: "分钟")
+                        Divider()
+                        StatCell(label: "本月会议", value: "\(s.month_meetings)", unit: "场")
+                        Divider()
+                        StatCell(label: "生成文档", value: "\(s.docs)", unit: "篇")
                     }
-                    Heatmap(perDay: s.per_day)
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    Heatmap(perDay: s.per_day).padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     HStack {
                         if let w = s.top_weekday {
                             Text("周\(["一", "二", "三", "四", "五", "六", "日"][w])会最多")
@@ -67,31 +67,30 @@ struct UsageView: View {
                             Text("多")
                         }
                     }
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                .padding(14)
-                .background(CardBackground())
-
-                HStack(alignment: .top, spacing: 8) {
-                    SceneCard(scenes: s.scenes)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("之最").font(.system(size: 13, weight: .semibold))
-                        VStack(spacing: 6) {
-                            FactRow(label: "最长一场", value: s.longest?.duration_text ?? "—")
-                            FactRow(label: "最忙的一天", value: s.busiest.map { "\(chineseDate($0.date, year: false)) · \($0.count) 场" } ?? "—")
-                            FactRow(label: "Codex 整理", value: "\(s.codex_runs) 次")
-                            FactRow(label: "梳理出的需求", value: "\(s.requirements) 条")
-                        }
+                    .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    HStack {
+                        Text("每天的录音")
+                        Spacer()
+                        Text("最长连续 \(s.streak_longest) 天 · 当前连续 \(s.streak_current) 天")
+                            .font(.caption).foregroundStyle(.secondary).fontWeight(.regular)
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .background(CardBackground())
+                }
+
+                Section("场景分布") { SceneDistribution(scenes: s.scenes) }
+
+                Section("之最") {
+                    LabeledContent("最长一场", value: s.longest?.duration_text ?? "—")
+                    LabeledContent("最忙的一天", value: s.busiest.map { "\(chineseDate($0.date, year: false)) · \($0.count) 场" } ?? "—")
+                    LabeledContent("Codex 整理", value: "\(s.codex_runs) 次")
+                    LabeledContent("梳理出的需求", value: "\(s.requirements) 条")
                 }
             } else {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 300)
             }
         }
-        .padding(20)
+        .formStyle(.grouped)
+        .frame(minHeight: 660)
         .task { await model.loadStats() }
     }
 
@@ -112,38 +111,18 @@ struct UsageView: View {
     }
 }
 
-struct CardBackground: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quinary)
-    }
-}
-
-struct StatCard: View {
+struct StatCell: View {
     let label: String
     let value: String
     let unit: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
             (Text(value).font(.system(size: 22, weight: .bold).monospacedDigit())
-                + Text(" \(unit)").font(.system(size: 12, weight: .medium)).foregroundColor(.secondary))
+                + Text(" \(unit)").font(.callout).foregroundColor(.secondary))
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(CardBackground())
-    }
-}
-
-struct FactRow: View {
-    let label: String
-    let value: String
-    var body: some View {
-        HStack {
-            Text(label).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).monospacedDigit()
-        }
-        .font(.system(size: 12))
+        .padding(.horizontal, 10)
     }
 }
 
@@ -233,17 +212,16 @@ struct Heatmap: View {
     }
 }
 
-struct SceneCard: View {
+struct SceneDistribution: View {
     let scenes: [SceneCount]
     private static let palette: [Color] = [.blue, .orange, .teal, .gray, .purple]
 
     var body: some View {
         let total = max(1, scenes.reduce(0) { $0 + $1.count })
-        VStack(alignment: .leading, spacing: 10) {
-            Text("场景分布").font(.system(size: 13, weight: .semibold))
-            if scenes.isEmpty {
-                Text("还没有生成过文档").font(.system(size: 11)).foregroundStyle(.secondary)
-            } else {
+        if scenes.isEmpty {
+            Text("还没有生成过文档").foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
                 GeometryReader { geo in
                     HStack(spacing: 2) {
                         ForEach(Array(scenes.enumerated()), id: \.offset) { i, s in
@@ -254,22 +232,19 @@ struct SceneCard: View {
                 }
                 .frame(height: 8)
                 .clipShape(Capsule())
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], alignment: .leading, spacing: 5) {
+                HStack(spacing: 16) {
                     ForEach(Array(scenes.enumerated()), id: \.offset) { i, s in
                         HStack(spacing: 5) {
                             Circle().fill(Self.palette[i % Self.palette.count]).frame(width: 7, height: 7)
-                            Text(s.name).lineLimit(1)
-                            Spacer(minLength: 2)
+                            Text(s.name)
                             Text("\(Int((Double(s.count) / Double(total) * 100).rounded()))%").foregroundStyle(.secondary)
                         }
-                        .font(.system(size: 11))
                     }
                 }
+                .font(.caption)
             }
+            .padding(.vertical, 4)
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(CardBackground())
     }
 }
 
@@ -362,24 +337,22 @@ struct TemplateEditorView: View {
     @StateObject var editor: TemplateEditorState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(editor.draft.isNew ? "新建模板" : "编辑模板：\(editor.draft.name)")
-                .font(.system(size: 15, weight: .bold))
-            VStack(spacing: 0) {
-                FieldRow(label: "名称", text: $editor.draft.name, prompt: "比如：周报素材")
-                Divider().padding(.horizontal, 12)
-                FieldRow(label: "面板里的说明", text: $editor.draft.desc, prompt: "一句话说明产出")
-                Divider().padding(.horizontal, 12)
-                FieldRow(label: "文档标题", text: $editor.draft.docTitle, prompt: "{date} {topic}")
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    TextField("名称", text: $editor.draft.name, prompt: Text("比如：周报素材"))
+                    TextField("面板里的说明", text: $editor.draft.desc, prompt: Text("一句话说明产出"))
+                    TextField("文档标题", text: $editor.draft.docTitle, prompt: Text("{date} {topic}"))
+                } header: {
+                    Text(editor.draft.isNew ? "新建模板" : "编辑模板：\(editor.draft.name)")
+                        .font(.headline).foregroundStyle(.primary)
+                }
+                Section("提示词") {
+                    MarkdownEditor(text: $editor.draft.prompt).frame(height: 320)
+                }
             }
-            .background(CardBackground())
-
-            Text("提示词").font(.system(size: 13, weight: .semibold)).padding(.leading, 10)
-            MarkdownEditor(text: $editor.draft.prompt)
-                .frame(height: 340)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.separator, lineWidth: 1))
+            .formStyle(.grouped)
+            .scrollDisabled(true)
 
             HStack {
                 if editor.draft.builtin {
@@ -395,24 +368,9 @@ struct TemplateEditorView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(editor.draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            .padding(.horizontal, 20).padding(.bottom, 18).padding(.top, 4)
         }
-        .padding(22)
-        .frame(width: 560)
-    }
-}
-
-struct FieldRow: View {
-    let label: String
-    @Binding var text: String
-    let prompt: String
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(label).font(.system(size: 13))
-            TextField("", text: $text, prompt: Text(prompt))
-                .textFieldStyle(.plain).multilineTextAlignment(.trailing)
-                .font(.system(size: 13)).foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(width: 560, height: 640)
     }
 }
 

@@ -10,15 +10,15 @@ struct MarkdownEditor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
-        scroll.drawsBackground = true
-        scroll.backgroundColor = .textBackgroundColor
+        scroll.drawsBackground = false
         let tv = scroll.documentView as! NSTextView
         tv.delegate = context.coordinator
+        tv.drawsBackground = false
         tv.isRichText = false
         tv.allowsUndo = true
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
-        tv.textContainerInset = NSSize(width: 12, height: 12)
+        tv.textContainerInset = NSSize(width: 2, height: 6)
         tv.font = MarkdownStyler.body
         tv.string = text
         MarkdownStyler.apply(to: tv)

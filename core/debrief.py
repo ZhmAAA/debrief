@@ -190,8 +190,12 @@ def cmd_import(a):
     state = load_json(STATE, {"imported": {}})
     imported = skipped = cleaned = 0
     now = time.time()
+    hidden = hidden_keys(state)
     for session, name, src in device_segments(a.volume):
         dst = REC / session / name
+        if f"{session}/{name}" in hidden:  # 用户从列表移除过的录音，不再导入
+            skipped += 1
+            continue
         size = src.stat().st_size
         key = f"{session}/{name}"
         if dst.exists() and dst.stat().st_size == size:
@@ -219,15 +223,23 @@ def cmd_import(a):
 
 
 # ---------- 分组与列表 ----------
+def hidden_keys(state=None):
+    state = state if state is not None else load_json(STATE, {})
+    return {k for keys in (state.get("hidden") or {}).values() for k in keys}
+
+
 def library_groups():
     groups = []
     if not REC.exists():
         return groups
+    hidden = hidden_keys()
     for sdir in sorted(REC.iterdir()):
         if not sdir.is_dir():
             continue
         segs = []
         for f in sorted(sdir.glob("*.wav")):
+            if f"{sdir.name}/{f.name}" in hidden:
+                continue
             st = seg_start(f.name)
             if st:
                 segs.append({"name": f.name, "path": str(f), "start": st,
@@ -363,6 +375,30 @@ def cmd_account(a):
     if not shutil.which("lark-cli"):
         err = "没有找到飞书 CLI（lark-cli）"
     out({"ok": False, "error": str(err) or "未登录"})
+    return 0
+
+
+def cmd_hide(a):
+    """从列表移除一场录音：整组隐藏，以后插上设备也不再导入。
+    本地文件和设备上的原文件都不删，`unhide` 可以恢复。"""
+    groups = {g["id"]: g for g in library_groups()}
+    g = groups.get(a.group)
+    if not g:
+        out({"error": f"找不到录音 {a.group}"})
+        return 1
+    state = load_json(STATE, {"imported": {}})
+    keys = [str(Path(s["path"]).relative_to(REC)) for s in g["segments"]]
+    state.setdefault("hidden", {})[a.group] = keys
+    save_json(STATE, state)
+    out({"ok": True, "group": a.group, "segments": len(keys)})
+    return 0
+
+
+def cmd_unhide(a):
+    state = load_json(STATE, {"imported": {}})
+    removed = (state.get("hidden") or {}).pop(a.group, None)
+    save_json(STATE, state)
+    out({"ok": removed is not None, "group": a.group})
     return 0
 
 
@@ -735,10 +771,15 @@ def main():
     p = sub.add_parser("stats")
     p.add_argument("--days", type=int, default=182)
     sub.add_parser("account")
+    p = sub.add_parser("hide")
+    p.add_argument("--group", required=True)
+    p = sub.add_parser("unhide")
+    p.add_argument("--group", required=True)
     a = ap.parse_args()
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
-                "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account}[a.cmd](a) or 0
+                "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account,
+                "hide": cmd_hide, "unhide": cmd_unhide}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})
         return 1

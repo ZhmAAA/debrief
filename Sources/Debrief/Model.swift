@@ -44,6 +44,9 @@ final class AppModel: NSObject, ObservableObject {
     @Published var templates: [TemplateInfo] = []
     @Published var selected: Set<String> = []
     @Published var showOlder = false
+    /// 刚从列表移除的录音，用于面板里的“撤销”
+    @Published var lastHidden: RecordingGroup?
+    private var hideToken = 0
 
     // 场景（模板）、方式（记住上次选择）
     @Published var scenes: Set<String> { didSet { defaults.set(Array(scenes), forKey: "selectedScenes") } }
@@ -224,6 +227,30 @@ final class AppModel: NSObject, ObservableObject {
     var olderCount: Int { groups.filter { $0.isDone && !$0.isNew && $0.startDate < cutoff }.count }
 
     var newDocCount: Int { groups.filter(\.isNew).reduce(0) { $0 + $1.docs.count } }
+
+    /// 从列表移除：整场录音隐藏，以后插上设备也不再导入；本地和设备上的文件都不删
+    func hide(_ g: RecordingGroup) {
+        selected.remove(g.id)
+        groups.removeAll { $0.id == g.id }
+        lastHidden = g
+        hideToken += 1
+        let token = hideToken
+        Task {
+            _ = try? await Core.run(["hide", "--group", g.id])
+            await refresh()
+            try? await Task.sleep(for: .seconds(8))
+            if hideToken == token { lastHidden = nil }
+        }
+    }
+
+    func undoHide() {
+        guard let g = lastHidden else { return }
+        lastHidden = nil
+        Task {
+            _ = try? await Core.run(["unhide", "--group", g.id])
+            await refresh()
+        }
+    }
 
     func toggle(_ g: RecordingGroup) {
         if selected.contains(g.id) { selected.remove(g.id) } else { selected.insert(g.id) }

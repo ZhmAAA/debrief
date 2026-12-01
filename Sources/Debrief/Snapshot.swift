@@ -78,6 +78,10 @@ enum Snapshot {
         await shot(PanelView(model: model), "1b-idle-older", dir, dark: false)
         model.showOlder = false
 
+        model.lastHidden = model.groups.first { $0.id == "f" }
+        await shot(PanelView(model: model), "1c-hidden-undo", dir, dark: false)
+        model.lastHidden = nil
+
         model.phase = .running
         model.runningGroup = model.groups.first
         model.nextGroup = model.groups[1]

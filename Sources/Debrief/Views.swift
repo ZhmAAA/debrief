@@ -24,6 +24,7 @@ struct PanelView: View {
         }
         .padding(6)
         .frame(width: 320)
+        .background(PanelGlassBackground().ignoresSafeArea())
     }
 }
 
@@ -178,7 +179,8 @@ struct IdleSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.newDocCount > 0 { NewDocsBanner(model: model) }
+            if let g = model.lastHidden { HiddenBanner(model: model, group: g) }
+            else if model.newDocCount > 0 { NewDocsBanner(model: model) }
             RecordingsList(model: model)
             MenuDivider()
             SectionHeader(title: "场景", trailing: "可多选")
@@ -243,6 +245,23 @@ struct NewDocsBanner: View {
     }
 }
 
+struct HiddenBanner: View {
+    @ObservedObject var model: AppModel
+    let group: RecordingGroup
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "eye.slash").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+            Text("已从列表移除 \(group.title)").font(.system(size: 12)).lineLimit(1)
+            Spacer()
+            Button("撤销", action: model.undoHide)
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Color.accentColor)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
+    }
+}
+
 struct RecordingsList: View {
     @ObservedObject var model: AppModel
 
@@ -298,6 +317,14 @@ struct RecordingRow: View {
                 }
             }
             if group.isDone { openButton }
+        }
+        .contextMenu {
+            if group.isDone {
+                ForEach(group.docs) { d in Button("打开\(d.name)") { model.open(d, of: group) } }
+                Divider()
+            }
+            Button("从列表移除") { model.hide(group) }
+                .disabled(model.phase == .running)
         }
     }
 
@@ -371,8 +398,9 @@ struct EmptyState: View {
         VStack(spacing: 6) {
             LogoGlyph().fill(.tertiary).frame(width: 46, height: 32)
             Text("插上录音设备").font(.system(size: 13, weight: .semibold)).padding(.top, 6)
-            Text("录音会自动导入到这台 Mac，然后在这里选场景、生成飞书文档。")
+            Text("录音会自动导入到这台 Mac，\n然后在这里选场景、生成飞书文档。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 24)
@@ -462,7 +490,7 @@ struct FooterRows: View {
     var body: some View {
         VStack(spacing: 0) {
             SettingsLink {
-                Text("设置…").font(.system(size: 13))
+                Text("设置").font(.system(size: 13))
                     .padding(.horizontal, 8).padding(.vertical, 5)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
