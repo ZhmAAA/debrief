@@ -27,7 +27,8 @@ struct MarkdownEditor: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let tv = scroll.documentView as! NSTextView
-        if tv.string != text {
+        // 正在用拼音等输入法打字（还没选字）时不能动文字，否则会把候选打断
+        if tv.string != text && !tv.hasMarkedText() {
             tv.string = text
             MarkdownStyler.apply(to: tv)
         }
@@ -40,7 +41,8 @@ struct MarkdownEditor: NSViewRepresentable {
         func textDidChange(_ n: Notification) {
             guard let tv = n.object as? NSTextView else { return }
             parent.text = tv.string
-            MarkdownStyler.apply(to: tv)
+            // 输入法还在组字时先不排版，选完字（文字真正落下）再排
+            if !tv.hasMarkedText() { MarkdownStyler.apply(to: tv) }
         }
     }
 }

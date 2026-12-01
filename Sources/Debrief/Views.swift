@@ -197,6 +197,9 @@ struct IdleSection: View {
                         Text(t.desc).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
+                // 读屏时念出场景名和说明，并告诉用户选没选中（之前只能靠圆圈颜色分辨）
+                .accessibilityLabel("\(t.name)，\(t.desc)")
+                .accessibilityAddTraits(model.scenes.contains(t.id) ? .isSelected : [])
                 .padding(.vertical, -1)
                 .opacity(model.engine == "none" ? 0.4 : 1)
                 .disabled(model.engine == "none")

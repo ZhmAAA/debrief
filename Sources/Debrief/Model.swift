@@ -12,6 +12,15 @@ enum DeviceState: Equatable {
     case attention(String)
 }
 
+/// 菜单栏图标动画的帧号。单独放在一个对象里：放在 AppModel 上的话，
+/// 处理期间整个面板和设置窗口会跟着每秒重绘 8 次。
+@MainActor
+final class IconAnimator: ObservableObject {
+    static let shared = IconAnimator()
+    @Published var frame = 0
+    @Published var running = false
+}
+
 /// 一批里没处理完的一场录音
 struct BatchFailure: Identifiable {
     var id: String { group.id }
@@ -51,7 +60,9 @@ final class AppModel: NSObject, ObservableObject {
     private let defaults = UserDefaults.standard
 
     // 设备与录音
-    @Published var device: DeviceState = .disconnected
+    @Published var device: DeviceState = .disconnected {
+        didSet { BatteryMonitor.shared.setActive(device != .disconnected) }
+    }
     @Published var deviceName = ""
     @Published var groups: [RecordingGroup] = []
     @Published var templates: [TemplateInfo] = []
@@ -83,7 +94,6 @@ final class AppModel: NSObject, ObservableObject {
     @Published var queueTotal = 0
     @Published var nextGroup: RecordingGroup?
     @Published var errorText = ""
-    @Published var iconFrame = 0
     /// 这一批生成的文档、没处理完的录音
     @Published var batchDocs: [DocInfo] = []
     @Published var batchFailures: [BatchFailure] = []
@@ -94,7 +104,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var stats: Stats?
     @Published var account: AccountInfo?
     @Published var avatar: NSImage?
-    @Published var editing: TemplateDraft?
+    @Published var editing: TemplateDraft? { didSet { if editing == nil { templateError = nil } } }
+    @Published var templateError: String?
 
     private var queue: [RecordingGroup] = []
     private var process: Process?
@@ -169,7 +180,6 @@ final class AppModel: NSObject, ObservableObject {
                 UNNotificationCategory(identifier: "FAILED", actions: [retry], intentIdentifiers: []),
             ])
         }
-        BatteryMonitor.shared.start()
         showLoginPrompt = !Self.isHeadless && !defaults.bool(forKey: "loginPromptShown")
             && SMAppService.mainApp.status != .enabled
         Task {
@@ -191,8 +201,23 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: 识别设备
 
+    /// 找出所有插着的录音设备。在后台线程里做：要读每个卷的信息，有时还要列目录，
+    /// 放在主线程上会卡住面板。只看本机的卷，不碰网络盘（慢、可能弹权限提示）。
+    private nonisolated static func scanRecorders() -> [(url: URL, media: String)] {
+        let keys: [URLResourceKey] = [.volumeIsLocalKey, .volumeIsBrowsableKey]
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys,
+                                                         options: [.skipHiddenVolumes]) ?? []
+        var found: [(url: URL, media: String)] = []
+        for v in vols where v.path.hasPrefix("/Volumes/") {
+            let values = try? v.resourceValues(forKeys: Set(keys))
+            if values?.volumeIsLocal == false { continue }
+            if let name = recorderMediaName(v) { found.append((v, name)) }
+        }
+        return found
+    }
+
     /// 卷名是 "NO NAME"，不可靠；按设备介质名或录音文件夹命名识别。返回介质名（识别不到为 nil）。
-    private func recorderMediaName(_ url: URL) -> String? {
+    private nonisolated static func recorderMediaName(_ url: URL) -> String? {
         var media: String?
         if let session = DASessionCreate(kCFAllocatorDefault),
            let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
@@ -216,13 +241,8 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     func checkVolumes(notify: Bool) async {
-        let vols = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
         // 双发一收充电盒同时连着两支发射器时会挂上两个卷：每一个都要导入，不能只导第一个
-        var found: [(url: URL, media: String)] = []
-        for v in vols where v.path.hasPrefix("/Volumes/") {
-            if let name = recorderMediaName(v) { found.append((v, name)) }
-        }
+        let found = await Task.detached(priority: .userInitiated) { Self.scanRecorders() }.value
         importedVolumes.formIntersection(found.map(\.url.path))  // 拔掉的设备下次插上要重新导入
         guard let first = found.first else {
             volumeURL = nil
@@ -611,14 +631,16 @@ final class AppModel: NSObject, ObservableObject {
 
     private func startIconAnimation() {
         iconTimer?.invalidate()
-        iconTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.iconFrame += 1 }
+        IconAnimator.shared.running = true
+        iconTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { _ in
+            Task { @MainActor in IconAnimator.shared.frame += 1 }
         }
     }
 
     private func stopIconAnimation() {
         iconTimer?.invalidate()
         iconTimer = nil
+        IconAnimator.shared.running = false
     }
 
     // MARK: 打开文档
@@ -684,13 +706,29 @@ final class AppModel: NSObject, ObservableObject {
                                 prompt: "## 要点\n\n## 待办\n", icon: "doc.text", builtin: false, isNew: true)
     }
 
+    /// 保存模板。保存失败时编辑框不关，并说明原因（之前失败也会直接关掉，改的内容就丢了）。
     func save(_ d: TemplateDraft) async {
+        templateError = nil
         let payload: [String: String] = ["id": d.id, "name": d.name, "desc": d.desc,
                                          "doc_title": d.docTitle, "prompt": d.prompt, "icon": d.icon]
         let data = try? JSONSerialization.data(withJSONObject: payload)
-        _ = try? await Core.run(["template", "save"], input: data)
+        let out = try? await Core.run(["template", "save"], input: data)
+        let result = out.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        guard result?["ok"] as? Bool == true else {
+            templateError = (result?["error"] as? String) ?? "没保存成功，请再试一次"
+            return
+        }
         editing = nil
         await refresh()
+    }
+
+    /// 模板标题里写了不认识的占位符：提醒一下（会原样出现在文档标题里，不会报错）
+    func unknownPlaceholders(in title: String) -> [String] {
+        let re = try? NSRegularExpression(pattern: #"\{([^{}]+)\}"#)
+        let ns = title as NSString
+        return (re?.matches(in: title, range: NSRange(location: 0, length: ns.length)) ?? [])
+            .map { ns.substring(with: $0.range(at: 1)) }
+            .filter { $0 != "date" && $0 != "topic" }
     }
 
     func templateAction(_ action: String, _ id: String) async {

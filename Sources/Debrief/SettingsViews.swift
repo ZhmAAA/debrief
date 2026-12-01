@@ -293,8 +293,9 @@ struct TemplateRow: View {
             .buttonStyle(.plain)
             .opacity(hover.on ? 1 : 0)
             .help("编辑模板")
+            .accessibilityLabel("编辑\(template.name)")
             Spacer()
-            Toggle("", isOn: Binding(get: { !model.disabledTemplates.contains(template.id) },
+            Toggle("在面板里显示\(template.name)", isOn: Binding(get: { !model.disabledTemplates.contains(template.id) },
                                      set: { model.setTemplate(template.id, enabled: $0) }))
                 .toggleStyle(.switch).labelsHidden()
         }
@@ -343,6 +344,12 @@ struct TemplateEditorView: View {
                     TextField("名称", text: $editor.draft.name, prompt: Text("比如：周报素材"))
                     TextField("面板里的说明", text: $editor.draft.desc, prompt: Text("一句话说明产出"))
                     TextField("文档标题", text: $editor.draft.docTitle, prompt: Text("{date} {topic}"))
+                    let unknown = model.unknownPlaceholders(in: editor.draft.docTitle)
+                    if !unknown.isEmpty {
+                        Text("只认识 {date}（日期）和 {topic}（AI 起的主题）。"
+                             + unknown.map { "{\($0)}" }.joined(separator: "、") + " 会原样出现在标题里。")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                    }
                 } header: {
                     Text(editor.draft.isNew ? "新建模板" : "编辑模板：\(editor.draft.name)")
                         .font(.headline).foregroundStyle(.primary)
@@ -360,6 +367,9 @@ struct TemplateEditorView: View {
                         // 只把内置内容填回编辑框，点保存才生效
                         if let d = model.defaultTemplate(for: editor.draft.id) { editor.draft = d }
                     }
+                }
+                if let err = model.templateError {
+                    Text(err).font(.system(size: 11)).foregroundStyle(.red).lineLimit(2)
                 }
                 Spacer()
                 Button("取消") { model.editing = nil }.keyboardShortcut(.cancelAction)

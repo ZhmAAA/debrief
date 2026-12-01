@@ -54,6 +54,11 @@ codesign --force --sign - "$APP" >/dev/null 2>&1
 echo "已生成 $PWD/$APP"
 
 if [ "${1:-}" = "--install" ]; then
+  # 正在处理录音时重装会把处理打断（下次能接着做，但这次白等了）。除非明确要求，先停下
+  if pgrep -f "core/debrief.py run" >/dev/null 2>&1 && [ "${2:-}" != "--force" ]; then
+    echo "Debrief 正在处理录音，现在安装会打断它。等处理完再装，或者用 ./build.sh --install --force 强制安装。"
+    exit 2
+  fi
   pkill -x Debrief 2>/dev/null || true
   rm -rf "$HOME/Applications/Debrief.app"
   # 旧名字 Mini2S 的版本：先退出并删掉，数据和设置会在新版首次启动时自动迁移

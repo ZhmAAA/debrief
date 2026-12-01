@@ -23,12 +23,24 @@ final class BatteryMonitor: ObservableObject {
         UserDefaults.standard.string(forKey: "batteryDeviceName") ?? "Mic Mini"
     }
 
-    func start() {
-        if timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+    /// 只在设备插着时每分钟读一次。电量和蓝牙名只在设备插着时才显示，
+    /// 设备不在时一直调用 system_profiler 是白费（以前一天要跑一千多次）。
+    func setActive(_ on: Bool) {
+        if on {
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.refresh() }
+                }
+                refresh()
             }
+        } else {
+            timer?.invalidate()
+            timer = nil
         }
+    }
+
+    /// 面板打开时补读一次（设备刚通过蓝牙连上时不用等一分钟）
+    func start() {
         refresh()
     }
 

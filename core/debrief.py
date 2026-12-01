@@ -537,8 +537,24 @@ def template_json(t):
             "builtin": t["builtin"], "modified": t["modified"], "custom": t["custom"]}
 
 
+MERGED_AUDIO = ("merged.m4a", "merged16k.wav", "merged.part.m4a", "merged16k.part.wav")
+
+
+def drop_merged_audio(job_dir):
+    """处理完成（或判定没有说话内容）后，合并出来的中间音频就用不上了：逐字稿已经缓存，
+    原始录音也还在，真要重新转写时会再合并。删掉它们，长会议能省下每小时一两百 MB。"""
+    for name in MERGED_AUDIO:
+        with contextlib.suppress(OSError):
+            (Path(job_dir) / name).unlink()
+
+
 def cmd_list(a):
-    out({"home": str(HOME), "groups": library_groups(),
+    groups = library_groups()
+    # 顺手清掉旧版本留下的中间音频（之前处理完不会删）
+    for g in groups:
+        if (g.get("job") or {}).get("status") in ("done", "silent"):
+            drop_merged_audio(JOBS / g["id"])
+    out({"home": str(HOME), "groups": groups,
          "templates": [template_json(t) for t in load_templates().values()]})
 
 
@@ -555,7 +571,13 @@ def cmd_template(a):
                                               ("desc", data.get("desc")), ("icon", data.get("icon") or "doc.text"),
                                               ("doc_title", data.get("doc_title") or "{date} {topic}")])
         text += "---\n" + (data.get("prompt") or "").strip() + "\n"
-        (USER_TPL / f"{tid}.md").write_text(text)
+        try:
+            tmp = USER_TPL / f".{tid}.md.tmp"
+            tmp.write_text(text)
+            tmp.replace(USER_TPL / f"{tid}.md")
+        except OSError as e:
+            out({"error": f"模板没保存成功：{e.strerror or e}"})
+            return 1
         out({"ok": True, "id": tid})
     elif a.action in ("reset", "delete"):
         p = USER_TPL / f"{a.id}.md"
@@ -1174,10 +1196,12 @@ def cmd_run(a):
         job.update(status="done", title=first.get("title"), doc_url=first.get("doc_url"),
                    minute_url=minute_url or None, docs=docs,
                    finished=dt.datetime.now().isoformat(timespec="seconds"), **extra)
+        drop_merged_audio(job.dir)
         out({"done": True, "docs": made, "minute_url": minute_url})
         return 0
     except Silent:
         job.update(status="silent", error=SILENT_MESSAGE, failed_stage="transcribe")
+        drop_merged_audio(job.dir)
         out({"error": SILENT_MESSAGE, "silent": True, "stage": "transcribe"})
         return 1
     except Cancelled:

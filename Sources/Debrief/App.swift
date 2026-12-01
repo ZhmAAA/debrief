@@ -14,13 +14,23 @@ struct DebriefApp: App {
             PanelView(model: model)
                 .background(PanelTopPin())  // 面板变高变矮时，顶边保持贴着菜单栏
         } label: {
-            Image(nsImage: MenuBarIcon.image(dimmed: model.device == .disconnected,
-                                             busyFrame: model.phase == .running ? model.iconFrame : nil))
+            MenuBarLabel(dimmed: model.device == .disconnected)
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView(model: model)
         }
+    }
+}
+
+/// 菜单栏图标。动画帧只在这里订阅，不会牵动面板重绘。
+struct MenuBarLabel: View {
+    let dimmed: Bool
+    @ObservedObject private var animator = IconAnimator.shared
+
+    var body: some View {
+        Image(nsImage: MenuBarIcon.image(dimmed: dimmed, busyFrame: animator.running ? animator.frame : nil))
+            .accessibilityLabel(animator.running ? "Debrief，正在处理录音" : "Debrief")
     }
 }
