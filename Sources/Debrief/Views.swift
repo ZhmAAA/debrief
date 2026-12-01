@@ -222,8 +222,8 @@ struct IdleSection: View {
     }
 }
 
-/// 主操作“生成飞书文档”：做成和场景一样的一行——蓝色圆形图标 + 文字，右边提示回车。
-/// 常驻浅灰底，看得出是可以点的；不可用时图标变灰、文字变淡。
+/// 主操作“生成飞书文档”：浅蓝底 + 蓝色字，整行、没有图标。
+/// 和顶部“刚生成 N 篇飞书文档”提示是同一种样式；悬停时底色稍深，不可用时变成灰底灰字。
 struct GenerateRow: View {
     @ObservedObject var model: AppModel
     @StateObject private var hover = Flag()
@@ -231,23 +231,16 @@ struct GenerateRow: View {
     var body: some View {
         let enabled = model.canStart
         Button(action: model.requestRun) {
-            HStack(spacing: 9) {
-                CircleIcon(symbol: "doc.badge.plus", style: enabled ? .selected : .normal)
-                Text(model.buttonTitle).font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                Spacer(minLength: 6)
-                if enabled {
-                    Image(systemName: "return").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-            }
-            .padding(.horizontal, 6).padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            Text(model.buttonTitle)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(hover.on && enabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.quaternary)))
+            .fill(enabled ? AnyShapeStyle(Color.accentColor.opacity(hover.on ? 0.22 : 0.14))
+                          : AnyShapeStyle(.quaternary)))
         .onHover { hover.on = $0 }
         .disabled(!enabled)
         .keyboardShortcut(.defaultAction)
