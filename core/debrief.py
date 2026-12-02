@@ -53,11 +53,14 @@ _paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"
           os.environ.get("PATH", "/usr/bin:/bin"), login_shell_path()]
 os.environ["PATH"] = ":".join(dict.fromkeys(p for part in _paths for p in part.split(":") if p))
 
-COMMON_RULES = """规则：
-1. 只依据逐字稿内容，不编造；听不清或不确定的人名、数字标注（存疑）。
-2. 引用原话时保留时间戳，格式 (mm:ss)。
-3. 输出纯 Markdown，不要代码块包裹，不要寒暄。
-4. 第一行必须是 `TOPIC: <不超过15字的主题>`，第二行起是正文。"""
+COMMON_RULES = """通用规则：
+1. 只依据逐字稿写，不编造；逐字稿里没有的写“未提及”或“未明确”，不要用常识补全。
+2. 逐字稿是语音识别的结果：明显的同音错字、术语错字按上下文改正；人名、公司名、数字拿不准时保留原样，标注（存疑）。同一个人名被识别成几种写法时，统一成最可能的那个。
+3. 说话人标注可能不准（一支麦克风录多人时尤其如此）：结合内容判断是谁说的；判断不了就不写人名，不要张冠李戴。
+4. 引用原话时附时间戳，格式 (mm:ss)，超过一小时写 (h:mm:ss)。逐字稿里的 00:12:30.610 换算成 (12:30)。
+5. 用简洁的书面中文，一句话说清一件事；同一条信息不要在几个部分里重复。
+6. 输出纯 Markdown，不要用代码块包起来，不要开场白和结束语。
+7. 第一行必须是 `TOPIC: <不超过15字的主题>`，第二行起是正文。主题写实际讨论的内容，不写“会议纪要”“访谈”这类类型词。"""
 
 
 # ---------- 通用 ----------
@@ -1031,12 +1034,13 @@ def ai_process(transcript, tpl, group, job, a, stage_id):
     llm = run_codex if a.engine == "codex" else run_local_llm
     start = dt.datetime.fromisoformat(group["start"])
     head = [tpl["prompt"], COMMON_RULES,
-            f"补充说明：{a.note}" if a.note else "",
+            f"用户的补充说明（和上面要求冲突时，以这里为准）：{a.note}" if a.note else "",
             f"录音时间：{start:%Y-%m-%d %H:%M}　时长：{group['duration_text']}"]
-    body = transcript
+    # 飞书逐字稿第一行是“生成逐字稿的时间|时长”，不是录音时间，留着会让 AI 以为时间对不上
+    body = re.sub(r"\A\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}(:\d{2})?[^\n]*\|[^\n]*\n+", "", transcript)
     # 本地小模型上下文有限：长逐字稿先分段提炼，再按模板汇总
-    if a.engine == "local" and len(transcript) > LOCAL_SINGLE_PASS:
-        chunks = [transcript[i:i + LOCAL_CHUNK] for i in range(0, len(transcript), LOCAL_CHUNK)]
+    if a.engine == "local" and len(body) > LOCAL_SINGLE_PASS:
+        chunks = [body[i:i + LOCAL_CHUNK] for i in range(0, len(body), LOCAL_CHUNK)]
         notes = []
         for i, c in enumerate(chunks, 1):
             stage(stage_id, "progress", msg=f"分段提炼 {i}/{len(chunks)}")
