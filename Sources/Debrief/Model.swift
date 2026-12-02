@@ -81,8 +81,9 @@ final class AppModel: NSObject, ObservableObject {
 
     /// 依赖检查结果（按当前选的转写、整理方式）
     @Published var health: Health?
-    /// Codex 账号额度
-    @Published var codexQuota: CodexQuota?
+    /// 订阅用量（Codex、Cursor…），按订阅 id 存
+    @Published var usage: [String: ServiceUsage] = [:]
+    private var usageCheckedAt = Date.distantPast
     /// 首次使用时在面板里问一次要不要开机自动启动
     @Published var showLoginPrompt = false
     /// 插上设备、导入完成后，按上次选的场景和方式自动生成
@@ -332,19 +333,47 @@ final class AppModel: NSObject, ObservableObject {
                     "--local-url", setting("localURL", "http://localhost:11434/v1"),
                     "--whisper-model", setting("whisperModel", "")]
         if let h = try? await Core.decode(Health.self, args) { health = h }
-        if engine == "codex" { await loadCodexQuota() }
+        await loadUsage()
     }
 
-    /// Codex 账号额度（本周已用、重置时间、积分余额）。流程脚本缓存 5 分钟；fresh 跳过缓存。
-    func loadCodexQuota(fresh: Bool = false) async {
-        if Snapshot.directory != nil, codexQuota != nil { return }
-        var args = ["codex-quota"]
-        if fresh { args.append("--fresh") }
-        if let q = try? await Core.decode(CodexQuota.self, args) { codexQuota = q }
+    /// 查订阅用量（已用多少、什么时候重置、积分余额）。流程脚本缓存 5 分钟；fresh 跳过缓存。
+    /// ids 为 nil 时只查面板要用的：设置里打开的订阅，加上整理用的 Codex。
+    func loadUsage(_ ids: [String]? = nil, fresh: Bool = false) async {
+        if Snapshot.directory != nil, !usage.isEmpty { return }
+        let off = UsageService.hidden(setting(UsageService.hiddenKey, ""))
+        let wanted = ids ?? UsageService.all.map(\.id).filter { !off.contains($0) || ($0 == "codex" && engine == "codex") }
+        if ids == nil { usageCheckedAt = Date() }
+        await withTaskGroup(of: (String, ServiceUsage?).self) { group in
+            for id in wanted {
+                group.addTask {
+                    (id, try? await Core.decode(ServiceUsage.self, ["usage", "--service", id] + (fresh ? ["--fresh"] : [])))
+                }
+            }
+            for await (id, u) in group { if let u { usage[id] = u } }
+        }
     }
 
-    /// 面板里要不要提醒：整理方式选的是 Codex，而且额度快用完了
-    var showQuotaWarning: Bool { engine == "codex" && codexQuota?.ok == true && codexQuota?.isLow == true }
+    /// 打开面板时：上次查过 5 分钟以上就再查一次
+    func refreshUsageIfStale() {
+        guard Date().timeIntervalSince(usageCheckedAt) > 300 else { return }
+        usageCheckedAt = Date()
+        Task { await loadUsage() }
+    }
+
+    /// 面板里显示的用量：设置里打开的订阅；Codex 关掉了，但整理用的是它而且快用完时照样显示
+    func panelUsage(hidden: Set<String>) -> [ServiceUsage] {
+        UsageService.all.compactMap { s in
+            guard let u = usage[s.id], u.ok else { return nil }
+            if !hidden.contains(s.id) { return u }
+            return s.id == "codex" && engine == "codex" && u.level != .normal ? u : nil
+        }
+    }
+
+    /// 整理选的是 Codex，额度又用完了：说清楚现在整理会失败、怎么办
+    var codexBlockedText: String? {
+        guard engine == "codex", usage["codex"]?.ok == true, usage["codex"]?.level == .out else { return nil }
+        return "Codex 额度用完了，重置前用它整理会失败，可以先把“整理”换成本地模型。"
+    }
 
     private func recheckHealth() {
         Task { await checkHealth() }
@@ -580,7 +609,7 @@ final class AppModel: NSObject, ObservableObject {
         Task {
             await refresh()
             notifyBatch(docs: docs, failures: failures)
-            if engine == "codex" { await loadCodexQuota(fresh: true) }  // 刚用掉一些，额度重新查一次
+            if engine == "codex" { await loadUsage(["codex"], fresh: true) }  // 刚用掉一些，额度重新查一次
         }
     }
 

@@ -1255,7 +1255,8 @@ def cmd_run(a):
         lock_fd.close()
 
 
-QUOTA_CACHE_SECONDS = 300
+USAGE_CACHE_SECONDS = 300
+USAGE_SERVICES = ("codex", "cursor")
 
 
 def read_codex_quota(timeout=12):
@@ -1296,25 +1297,17 @@ def read_codex_quota(timeout=12):
             os.killpg(p.pid, signal.SIGTERM)
 
 
-def cmd_codex_quota(a):
-    """Codex 额度：本周（或当前周期）已用多少、什么时候重置、积分余额。缓存 5 分钟，--fresh 跳过缓存。"""
-    cache = HOME / "cache" / "codex_quota.json"
-    if not a.fresh:
-        cached = load_json(cache, None)
-        if cached and time.time() - cached.get("checked_at", 0) < QUOTA_CACHE_SECONDS:
-            out(cached)
-            return 0
+def codex_usage():
+    """Codex 账号额度：本周（或当前周期）已用多少、什么时候重置、积分余额。"""
     if not shutil.which("codex"):
-        out({"ok": False, "error": "没有找到 Codex 命令行"})
-        return 0
+        return {"ok": False, "error": "没有找到 Codex 命令行"}
     res = read_codex_quota()
     limits = (res or {}).get("rateLimits") or {}
     primary = limits.get("primary") or {}
     if not primary:
-        out({"ok": False, "error": "读不到 Codex 额度（可能是 Codex 版本不支持，或者没有登录）"})
-        return 0
+        return {"ok": False, "error": "读不到 Codex 额度（可能是 Codex 版本不支持，或者没有登录）"}
     credits = limits.get("credits") or {}
-    info = {
+    return {
         "ok": True,
         "used_percent": primary.get("usedPercent"),
         "window_minutes": primary.get("windowDurationMins"),
@@ -1325,9 +1318,104 @@ def cmd_codex_quota(a):
         "plan": limits.get("planType"),
         "reached": limits.get("rateLimitReachedType"),
         "usage_allowed": (res or {}).get("ordinaryUsageAllowed", True),
-        "checked_at": time.time(),
     }
-    save_json(cache, info)
+
+
+def cursor_token():
+    """cursor-agent 登录后存在钥匙串里的令牌。只读，没有就返回 None。"""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", "cursor-access-token", "-w"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    tok = r.stdout.strip()
+    return tok if r.returncode == 0 and tok.count(".") == 2 else None
+
+
+def cursor_rpc(method, token, timeout=15):
+    """Cursor 自己的后台接口（Cursor 编辑器和 cursor-agent 用的那个），只读查询，不消耗用量。"""
+    req = urllib.request.Request(
+        f"https://api2.cursor.sh/aiserver.v1.DashboardService/{method}", data=b"{}", method="POST",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "Connect-Protocol-Version": "1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def parse_cursor_usage(usage, plan):
+    """把 Cursor 的 GetCurrentPeriodUsage 和 GetPlanInfo 整理成和 Codex 一样的字段。"""
+    pct = ((usage or {}).get("planUsage") or {}).get("totalPercentUsed")
+    if pct is None:
+        return None
+    info = (plan or {}).get("planInfo") or {}
+
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    window = {"INCLUDED_USAGE_PERIOD_DAILY": 1440, "INCLUDED_USAGE_PERIOD_WEEKLY": 10080,
+              "INCLUDED_USAGE_PERIOD_MONTHLY": 43200}.get(info.get("includedUsagePeriod"))
+    start, end = num(usage.get("billingCycleStart")), num(usage.get("billingCycleEnd"))
+    if window is None and start and end:
+        window = round((end - start) / 60000)
+    resets = num(info.get("includedUsageResetsAt")) or end
+    # 超出后按量付费：开了就有上限或余额（单位是美分）
+    spend = usage.get("spendLimitUsage") or {}
+    limit = next((v for v in (num(spend.get(k)) for k in ("individualLimit", "pooledLimit")) if v), None)
+    left = next((v for v in (num(spend.get(k)) for k in ("individualRemaining", "pooledRemaining"))
+                 if v is not None), None)
+    pct = float(pct)
+    return {
+        "ok": True,
+        "used_percent": round(pct, 2),
+        "window_minutes": window,
+        "resets_at": resets / 1000 if resets else None,
+        "has_credits": bool(limit or left),
+        "unlimited": False,
+        "credits_balance": f"{left / 100:.2f}" if left is not None else None,
+        "plan": info.get("planName"),
+        "reached": "plan" if pct >= 100 else None,
+        "usage_allowed": True,
+    }
+
+
+def cursor_usage():
+    """Cursor 账号本周期的用量。用 cursor-agent 的登录，只发给 Cursor 自己的服务器。"""
+    token = cursor_token()
+    if not token:
+        if not shutil.which("cursor-agent"):
+            return {"ok": False, "error": "没有找到 Cursor 命令行 cursor-agent"}
+        return {"ok": False, "error": "没有登录 Cursor，在终端运行 cursor-agent login"}
+    try:
+        usage = cursor_rpc("GetCurrentPeriodUsage", token)
+        try:
+            plan = cursor_rpc("GetPlanInfo", token)
+        except (urllib.error.URLError, OSError, ValueError):
+            plan = {}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return {"ok": False, "error": "Cursor 登录已过期，在终端运行 cursor-agent login"}
+        return {"ok": False, "error": f"Cursor 暂时查不到用量（{e.code}）"}
+    except (urllib.error.URLError, OSError, ValueError):
+        return {"ok": False, "error": "连不上 Cursor，稍后再试"}
+    return parse_cursor_usage(usage, plan) or {"ok": False, "error": "读不到 Cursor 用量（接口可能改了）"}
+
+
+def cmd_usage(a):
+    """订阅用量（Codex、Cursor）。查询不消耗额度。成功的结果缓存 5 分钟，--fresh 跳过缓存。"""
+    cache = HOME / "cache" / f"usage_{a.service}.json"
+    if not a.fresh:
+        cached = load_json(cache, None)
+        if cached and time.time() - cached.get("checked_at", 0) < USAGE_CACHE_SECONDS:
+            out(cached)
+            return 0
+    info = {"codex": codex_usage, "cursor": cursor_usage}[a.service]()
+    info["service"] = a.service
+    if info.get("ok"):
+        info["checked_at"] = time.time()
+        save_json(cache, info)
     out(info)
     return 0
 
@@ -1439,7 +1527,8 @@ def main():
     p = sub.add_parser("locate")
     p.add_argument("--group", required=True)
     p.add_argument("--volume", action="append", help="插着的设备，可以给多个")
-    p = sub.add_parser("codex-quota")
+    p = sub.add_parser("usage")
+    p.add_argument("--service", required=True, choices=USAGE_SERVICES)
     p.add_argument("--fresh", action="store_true", help="不用缓存，重新查")
     p = sub.add_parser("doctor")
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
@@ -1450,7 +1539,7 @@ def main():
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
                 "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account,
-                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor, "codex-quota": cmd_codex_quota,
+                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor, "usage": cmd_usage,
                 "locate": cmd_locate}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})

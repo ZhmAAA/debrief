@@ -573,7 +573,7 @@ class CodexQuotaTests(TempHome):
         super().tearDown()
 
     def quota(self, fresh=False):
-        return self.call(d.cmd_codex_quota, SimpleNamespace(fresh=fresh))
+        return self.call(d.cmd_usage, SimpleNamespace(service="codex", fresh=fresh))
 
     def test_reads_usage_reset_and_credits(self):
         q = self.quota(fresh=True)
@@ -584,6 +584,7 @@ class CodexQuotaTests(TempHome):
         self.assertEqual(q["credits_balance"], "44917.95")
         self.assertTrue(q["has_credits"])
         self.assertTrue(q["usage_allowed"])
+        self.assertEqual(q["service"], "codex")
 
     def test_cached_for_a_few_minutes(self):
         self.quota(fresh=True)
@@ -597,6 +598,80 @@ class CodexQuotaTests(TempHome):
         q = self.quota(fresh=True)
         self.assertFalse(q["ok"])
         self.assertIn("Codex", q["error"])
+
+
+# Cursor 的两个接口实际返回的样子（2026-12，Ultra 套餐，每周额度）
+CURSOR_USAGE = {"billingCycleStart": "1796118134138", "billingCycleEnd": "1796722934138",
+                "planUsage": {"remainingBonus": False, "autoPercentUsed": 0.4332520985648524,
+                              "totalPercentUsed": 0.4332520985648524},
+                "spendLimitUsage": {"limitType": "user"}, "enabled": True}
+CURSOR_PLAN = {"planInfo": {"planName": "Ultra", "billingCycleEnd": "1796895735846",
+                            "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY",
+                            "includedUsageResetsAt": "1796722934138"}}
+
+
+class CursorUsageTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self._saved_fns = (d.cursor_token, d.cursor_rpc)
+        self.calls = 0
+        self.usage = dict(CURSOR_USAGE)
+        d.cursor_token = lambda: "a.b.c"
+
+        def rpc(method, token, timeout=15):
+            self.calls += 1
+            return self.usage if method == "GetCurrentPeriodUsage" else CURSOR_PLAN
+        d.cursor_rpc = rpc
+
+    def tearDown(self):
+        d.cursor_token, d.cursor_rpc = self._saved_fns
+        super().tearDown()
+
+    def usage_cmd(self, fresh=False):
+        return self.call(d.cmd_usage, SimpleNamespace(service="cursor", fresh=fresh))
+
+    def test_weekly_plan(self):
+        u = self.usage_cmd(fresh=True)
+        self.assertTrue(u["ok"])
+        self.assertEqual(u["service"], "cursor")
+        self.assertEqual(u["used_percent"], 0.43)
+        self.assertEqual(u["window_minutes"], 10080)
+        self.assertAlmostEqual(u["resets_at"], 1796722934.138)
+        self.assertEqual(u["plan"], "Ultra")
+        self.assertFalse(u["has_credits"])
+        self.assertIsNone(u["reached"])
+
+    def test_window_from_billing_cycle_when_plan_unknown(self):
+        u = d.parse_cursor_usage(CURSOR_USAGE, {})
+        self.assertEqual(u["window_minutes"], 10080)
+        self.assertAlmostEqual(u["resets_at"], 1796722934.138)
+
+    def test_used_up_with_on_demand(self):
+        usage = dict(CURSOR_USAGE, planUsage={"totalPercentUsed": 100},
+                     spendLimitUsage={"individualLimit": 5000, "individualRemaining": 1234})
+        u = d.parse_cursor_usage(usage, CURSOR_PLAN)
+        self.assertEqual(u["reached"], "plan")
+        self.assertTrue(u["has_credits"])
+        self.assertEqual(u["credits_balance"], "12.34")
+
+    def test_not_logged_in(self):
+        d.cursor_token = lambda: None
+        u = self.usage_cmd(fresh=True)
+        self.assertFalse(u["ok"])
+        self.assertIn("cursor-agent", u["error"])
+
+    def test_unknown_shape_is_not_ok(self):
+        self.usage = {"planUsage": {}}
+        self.assertFalse(self.usage_cmd(fresh=True)["ok"])
+
+    def test_cached_and_errors_not_cached(self):
+        self.usage_cmd(fresh=True)
+        self.assertEqual(self.calls, 2)
+        self.usage_cmd()
+        self.assertEqual(self.calls, 2, "5 分钟内直接用缓存")
+        d.cursor_token = lambda: None
+        self.assertFalse(self.usage_cmd(fresh=True)["ok"])
+        self.assertTrue(self.usage_cmd()["ok"], "查失败的结果不覆盖缓存")
 
 
 if __name__ == "__main__":

@@ -27,6 +27,9 @@ struct PanelView: View {
         .padding(6)
         .frame(width: 320)
         .background(PanelGlassBackground().ignoresSafeArea())
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            model.refreshUsageIfStale()
+        }
     }
 }
 
@@ -185,7 +188,7 @@ struct IdleSection: View {
             if let g = model.lastHidden { HiddenBanner(model: model, group: g) }
             else if model.newDocCount > 0 { NewDocsBanner(model: model) }
             if !model.healthProblems.isEmpty { HealthBanner(model: model) }
-            else if model.showQuotaWarning { QuotaBanner(model: model) }
+            UsageStrip(model: model)
             RecordingsList(model: model)
             MenuDivider()
             SectionHeader(title: "场景", trailing: "可多选")

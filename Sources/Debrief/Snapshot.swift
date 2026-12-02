@@ -57,6 +57,17 @@ enum Snapshot {
                      busiest: .init(date: "2026-10-21", count: 5), codex_runs: 124, requirements: 86)
     }
 
+    /// 假的订阅用量：days 天后的 hour:29 重置
+    private static func fakeUsage(_ service: String, _ used: Double, credits: Bool = false, reached: Bool = false,
+                                  days: Int = 0, hour: Int = 19) -> ServiceUsage {
+        let day = Calendar.current.date(byAdding: .day, value: days, to: Date())!
+        let reset = Calendar.current.date(bySettingHour: hour, minute: 29, second: 0, of: day)!
+        return ServiceUsage(ok: true, service: service, used_percent: used, window_minutes: 10080,
+                            resets_at: reset.timeIntervalSince1970, has_credits: credits, unlimited: false,
+                            credits_balance: credits ? "44917.954" : nil, plan: nil,
+                            reached: reached ? "primary" : nil, usage_allowed: true)
+    }
+
     static func run(model: AppModel, dir: String) async {
         try? await Task.sleep(for: .seconds(1))
         // --real：只按当前真实数据渲染面板（设备、录音、场景都不造假）
@@ -72,7 +83,18 @@ enum Snapshot {
         model.groups = fakeGroups(newDone: false)
         model.selected = ["a", "b"]
         model.scenes = ["meeting", "requirements"]
+        model.usage = ["codex": fakeUsage("codex", 62, credits: true), "cursor": fakeUsage("cursor", 0.43, days: 5, hour: 18)]
         await both(PanelView(model: model), "1-idle", dir)
+
+        // 用量：快用完 / 用完了在花积分 / 用完了整理会失败
+        let realEngine = model.engine
+        model.engine = "codex"
+        model.usage = ["codex": fakeUsage("codex", 100, credits: true, reached: true), "cursor": fakeUsage("cursor", 93, days: 5, hour: 18)]
+        await both(PanelView(model: model), "1e-usage-low", dir)
+        model.usage = ["codex": fakeUsage("codex", 100, reached: true), "cursor": fakeUsage("cursor", 30, days: 5, hour: 18)]
+        await shot(PanelView(model: model), "1f-usage-out", dir, dark: false)
+        model.engine = realEngine
+        model.usage = ["codex": fakeUsage("codex", 95, credits: true), "cursor": fakeUsage("cursor", 0.43, days: 5, hour: 18)]
 
         model.showOlder = true
         await shot(PanelView(model: model), "1b-idle-older", dir, dark: false)
@@ -141,7 +163,7 @@ enum Snapshot {
         await both(UsageView(model: model).frame(width: 560), "6-usage", dir, framed: false)
         await shot(TemplatesView(model: model).frame(width: 560, height: 380), "7-templates", dir, dark: false, framed: false)
         model.account = AccountInfo(ok: true, name: "示例用户", avatar: nil, error: nil)
-        await shot(ServicesView(model: model).frame(width: 560, height: 1060), "8-services", dir, dark: false, framed: false)
+        await both(ServicesView(model: model).frame(width: 560, height: 1240), "8-services", dir, framed: false)
         if let t = model.templates.first(where: { $0.id == "requirements" }) {
             model.edit(t)
             await shot(TemplateEditorView(model: model, editor: TemplateEditorState(model.editing!)),

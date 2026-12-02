@@ -418,6 +418,15 @@ struct ServicesView: View {
     @AppStorage("cleanupDevice") private var cleanupDevice = false
     @AppStorage("autoProcess") private var autoProcess = false
     @StateObject private var login = LoginItem()
+    @AppStorage(UsageService.hiddenKey) private var hiddenUsage = ""
+
+    private func shownInPanel(_ id: String) -> Binding<Bool> {
+        Binding(get: { !UsageService.hidden(hiddenUsage).contains(id) }, set: { on in
+            var off = UsageService.hidden(hiddenUsage)
+            if on { off.remove(id) } else { off.insert(id) }
+            hiddenUsage = off.sorted().joined(separator: ",")
+        })
+    }
 
     var body: some View {
         Form {
@@ -451,26 +460,25 @@ struct ServicesView: View {
                 LabeledContent("当前账号") { AccountBadge(model: model) }
                 TextField("保存到的文件夹", text: $folderToken, prompt: Text("留空则放在云盘根目录"))
             }
+            Section {
+                ForEach(UsageService.all) { s in
+                    UsageSettingsRow(service: s, usage: model.usage[s.id], shown: shownInPanel(s.id))
+                }
+            } header: {
+                Text("用量")
+            } footer: {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("打开的会显示在菜单栏面板里。用量向各家账号查询，不消耗额度。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("刷新") { Task { await model.loadUsage(UsageService.all.map(\.id), fresh: true) } }
+                        .controlSize(.small)
+                }
+            }
             Section("Codex") {
                 TextField("模型", text: $codexModel, prompt: Text("留空用 Codex 自带的默认模型"))
                 Picker("推理强度", selection: $codexEffort) {
                     Text("低").tag("low"); Text("中").tag("medium"); Text("高").tag("high")
-                }
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        if let q = model.codexQuota {
-                            Text(q.ok ? q.summary : (q.error ?? "读不到"))
-                                .foregroundStyle(q.ok && q.isLow ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
-                                .textSelection(.enabled)
-                        } else {
-                            Text("读取中…").foregroundStyle(.secondary)
-                        }
-                        Button("刷新") { Task { await model.loadCodexQuota(fresh: true) } }
-                            .controlSize(.small)
-                    }
-                } label: {
-                    Text("额度")
-                    Text("来自 Codex 账号，查询不消耗额度")
                 }
             }
             Section("本地") {
@@ -500,7 +508,7 @@ struct ServicesView: View {
             login.reload()
             await model.loadAccount()
             await model.checkHealth()
-            await model.loadCodexQuota()  // 整理方式不是 Codex 时 checkHealth 不查额度，这里补一次
+            await model.loadUsage(UsageService.all.map(\.id))  // 面板里关掉的订阅，这里也要显示
         }
     }
 }
