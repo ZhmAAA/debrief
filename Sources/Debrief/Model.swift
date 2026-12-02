@@ -168,6 +168,11 @@ final class AppModel: NSObject, ObservableObject {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didMountNotification, object: nil)
         nc.addObserver(self, selector: #selector(volumeChanged), name: NSWorkspace.didUnmountNotification, object: nil)
+        // “今天 / 昨天”和“更早的录音”是按当天日期算的：过了零点、或者 Mac 睡过夜醒来，
+        // 列表没变化就不会重画，会一直显示昨天的“今天”。这两个时刻主动刷新一次。
+        nc.addObserver(self, selector: #selector(dayMayHaveChanged), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(dayMayHaveChanged),
+                                               name: .NSCalendarDayChanged, object: nil)
         // 退出 App 时把正在跑的流程停掉（流程会把状态记成“已取消”，下次可以接着做）
         NotificationCenter.default.addObserver(self, selector: #selector(appWillTerminate),
                                                name: NSApplication.willTerminateNotification, object: nil)
@@ -195,6 +200,10 @@ final class AppModel: NSObject, ObservableObject {
 
     @objc private nonisolated func volumeChanged(_ n: Notification) {
         Task { @MainActor in await self.checkVolumes(notify: true) }
+    }
+
+    @objc private nonisolated func dayMayHaveChanged(_ n: Notification) {
+        Task { @MainActor in await self.refresh() }
     }
 
     @objc private nonisolated func appWillTerminate(_ n: Notification) {
