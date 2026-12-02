@@ -27,9 +27,6 @@ struct PanelView: View {
         .padding(6)
         .frame(width: 320)
         .background(PanelGlassBackground().ignoresSafeArea())
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            model.refreshUsageIfStale()
-        }
     }
 }
 

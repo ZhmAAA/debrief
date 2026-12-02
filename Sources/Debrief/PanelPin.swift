@@ -10,10 +10,18 @@ import SwiftUI
 /// 这里挂在面板内容的背景上：内容大小一变、窗口大小一变、面板重新弹出，
 /// 就把窗口调成和内容一样高，并把顶边放回菜单栏下方。
 struct PanelTopPin: NSViewRepresentable {
-    func makeNSView(context: Context) -> PinView { PinView() }
-    func updateNSView(_ nsView: PinView, context: Context) {}
+    /// 面板每次弹出时调一次（这个视图只在菜单栏面板里，设置窗口变成前台不会触发）
+    var onShow: @MainActor () -> Void = {}
+
+    func makeNSView(context: Context) -> PinView {
+        let v = PinView()
+        v.onShow = onShow
+        return v
+    }
+    func updateNSView(_ nsView: PinView, context: Context) { nsView.onShow = onShow }
 
     final class PinView: NSView {
+        var onShow: @MainActor () -> Void = {}
         private var observers: [NSObjectProtocol] = []
         /// 面板刚弹出时系统摆好的顶边位置（找不到菜单栏图标所在的窗口时用它）
         private var shownTop: CGFloat?
@@ -50,7 +58,10 @@ struct PanelTopPin: NSViewRepresentable {
         private func windowShown() {
             guard let w = window else { return }
             if w.occlusionState.contains(.visible) {
-                if shownTop == nil { shownTop = w.frame.maxY }
+                if shownTop == nil {  // 刚弹出（收起后再打开）
+                    shownTop = w.frame.maxY
+                    onShow()
+                }
                 schedulePin()
             } else {
                 shownTop = nil  // 面板收起：下次弹出时重新记

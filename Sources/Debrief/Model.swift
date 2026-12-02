@@ -83,7 +83,8 @@ final class AppModel: NSObject, ObservableObject {
     @Published var health: Health?
     /// 订阅用量（Codex、Cursor…），按订阅 id 存
     @Published var usage: [String: ServiceUsage] = [:]
-    private var usageCheckedAt = Date.distantPast
+    /// 正在查的订阅：同一个订阅不同时查两次
+    private var usageLoading: Set<String> = []
     /// 首次使用时在面板里问一次要不要开机自动启动
     @Published var showLoginPrompt = false
     /// 插上设备、导入完成后，按上次选的场景和方式自动生成
@@ -338,11 +339,15 @@ final class AppModel: NSObject, ObservableObject {
 
     /// 查订阅用量（已用多少、什么时候重置、积分余额）。流程脚本缓存 5 分钟；fresh 跳过缓存。
     /// ids 为 nil 时只查面板要用的：设置里打开的订阅，加上整理正在用的那个。
+    /// 正在查的订阅跳过，查完的结果自然会更新上来。
     func loadUsage(_ ids: [String]? = nil, fresh: Bool = false) async {
         if Snapshot.directory != nil, !usage.isEmpty { return }
         let off = UsageService.hidden(setting(UsageService.hiddenKey, ""))
-        let wanted = ids ?? UsageService.all.map(\.id).filter { !off.contains($0) || $0 == engine }
-        if ids == nil { usageCheckedAt = Date() }
+        let wanted = (ids ?? UsageService.all.map(\.id).filter { !off.contains($0) || $0 == engine })
+            .filter { !usageLoading.contains($0) }
+        guard !wanted.isEmpty else { return }
+        usageLoading.formUnion(wanted)
+        defer { usageLoading.subtract(wanted) }
         await withTaskGroup(of: (String, ServiceUsage?).self) { group in
             for id in wanted {
                 group.addTask {
@@ -353,11 +358,9 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// 打开面板时：上次查过 5 分钟以上就再查一次
-    func refreshUsageIfStale() {
-        guard Date().timeIntervalSince(usageCheckedAt) > 300 else { return }
-        usageCheckedAt = Date()
-        Task { await loadUsage() }
+    /// 打开面板时：先显示上次的结果，同时在后台重新查一次（不用缓存，大约 3 秒，不消耗额度）
+    func panelOpened() {
+        Task { await loadUsage(fresh: true) }
     }
 
     /// 面板里显示的用量：设置里打开的订阅；关掉了，但整理用的是它而且快用完时照样显示

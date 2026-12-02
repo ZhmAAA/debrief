@@ -12,7 +12,7 @@ struct DebriefApp: App {
         // 截图、自动跑流程这类调试运行不放菜单栏图标，免得和正在用的那份并排出现两个
         MenuBarExtra(isInserted: .constant(!AppModel.isHeadless)) {
             PanelView(model: model)
-                .background(PanelTopPin())  // 面板变高变矮时，顶边保持贴着菜单栏
+                .background(PanelTopPin(onShow: { model.panelOpened() }))  // 面板变高变矮时，顶边保持贴着菜单栏
         } label: {
             MenuBarLabel(dimmed: model.device == .disconnected)
         }
