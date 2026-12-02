@@ -3,7 +3,7 @@
 
   debrief.py import --volume /Volumes/NO\\ NAME [--cleanup-days 7]
   debrief.py list
-  debrief.py run --group 20261201_145658 --asr feishu|local --engine codex|local|none
+  debrief.py run --group 20261201_145658 --asr feishu|local --engine codex|cursor|local|none
                 --template meeting [--note ...] [--folder-token ...] ...
 
 所有输出均为 JSON；run 逐行输出进度事件（JSON Lines）。
@@ -226,9 +226,11 @@ TOOL_HINTS = {
     "ffmpeg": "没有找到 ffmpeg，请先在终端运行 brew install ffmpeg",
     "lark-cli": "没有找到飞书命令行工具 lark-cli，请先安装并登录",
     "codex": "没有找到 Codex 命令行，请先安装并登录，或在面板里把“整理”换成别的方式",
+    "cursor-agent": "没有找到 Cursor 命令行 cursor-agent，请先安装并登录，或在面板里把“整理”换成别的方式",
     "whisper-cli": "没有找到 whisper-cli，请先在终端运行 brew install whisper-cpp，或改用飞书妙记转写",
 }
-TOOL_NAMES = {"ffmpeg": "音频合并", "lark-cli": "飞书", "codex": "Codex", "whisper-cli": "本地转写"}
+TOOL_NAMES = {"ffmpeg": "音频合并", "lark-cli": "飞书", "codex": "Codex", "cursor-agent": "Cursor",
+              "whisper-cli": "本地转写"}
 CURRENT_CHILD = None  # 正在跑的子进程；取消时连同它的子进程一起停掉
 
 
@@ -962,6 +964,38 @@ def run_codex(prompt, job, a):
     return o.read_text()
 
 
+# Cursor 的只读问答模式（ask）默认还能读电脑上的任何文件。逐字稿里任何人说的话都不能借它去读文件、
+# 跑命令、联网，所以在空目录里放一份权限设置，把这些全部拒掉（拒绝优先于用户自己的允许列表）。
+CURSOR_DENY = {"permissions": {"allow": [], "deny": [
+    "Read(**)", "Read(/**)", "Write(**)", "Write(/**)", "Shell(*)", "WebFetch(*)", "Mcp(*:*)"]}}
+
+
+def cursor_error_text(raw):
+    """把 cursor-agent 的报错翻译成能照着做的话。"""
+    low = raw.lower()
+    if "not included" in low or "actionrequired" in low or "buy credits" in low:
+        return ("Cursor 不能用这个模型（不在套餐额度里，或者本周额度用完了）：请在 设置 › 服务 › Cursor 里换一个模型，"
+                "留空用 Auto。" + raw.strip()[-200:])
+    if any(k in low for k in ("not authenticated", "not logged", "unauthorized", "please log in", "agent login")):
+        return "Cursor 没有登录或登录已过期，请在终端运行 cursor-agent login 后重试。"
+    if any(k in low for k in ("cannot use this model", "model not found", "invalid model", "unknown model")):
+        return "Cursor 不认识这个模型：请在 设置 › 服务 › Cursor 里改模型名（可运行 cursor-agent --list-models 查看），留空用 Auto。"
+    return "Cursor 处理失败：" + raw.strip()[-400:]
+
+
+def run_cursor(prompt, job, a):
+    # 留空用 Auto（Cursor 自动选模型）；不跟着 cursor-agent 上次手动选的模型走，那个可能不在套餐额度里
+    args = ["cursor-agent", "-p", "--mode", "ask", "--output-format", "text", "--trust",
+            "--sandbox", "enabled", "--model", a.cursor_model or "auto"]
+    with tempfile.TemporaryDirectory(prefix="debrief-cursor-") as empty:
+        (Path(empty) / ".cursor").mkdir()
+        (Path(empty) / ".cursor" / "cli.json").write_text(json.dumps(CURSOR_DENY))
+        code, so, err = run_cmd(args + ["--workspace", empty], cwd=empty, input=prompt, timeout=1800)
+    if code or not so.strip():
+        raise RuntimeError(cursor_error_text(err.strip() or so.strip() or f"退出码 {code}"))
+    return so
+
+
 LOCAL_CTX_MIN, LOCAL_CTX_MAX = 8192, 16384  # 16GB 内存的 Mac 跑 8B 模型，16k 上下文比较稳妥
 LOCAL_SINGLE_PASS = 12000  # 逐字稿不超过这么多字，一次整理；更长的先分段提炼
 LOCAL_CHUNK = 8000
@@ -1010,14 +1044,14 @@ def run_local_llm(prompt, job, a):
                 "options": {"num_ctx": context_size(prompt)}})
             text = (res.get("message") or {}).get("content", "")
             if res.get("done_reason") == "length":
-                raise RuntimeError("本地模型的输出被截断了，可以换一个上下文更大的模型，或改用 Codex 整理。")
+                raise RuntimeError("本地模型的输出被截断了，可以换一个上下文更大的模型，或改用 Codex、Cursor 整理。")
         else:
             res = post_json(a.local_url.rstrip("/") + "/chat/completions",
                             {"model": a.local_model, "stream": False, "messages": messages})
             choice = res["choices"][0]
             text = choice["message"]["content"]
             if choice.get("finish_reason") == "length":
-                raise RuntimeError("本地模型的输出被截断了，请在模型服务里把上下文长度调大，或改用 Codex 整理。")
+                raise RuntimeError("本地模型的输出被截断了，请在模型服务里把上下文长度调大，或改用 Codex、Cursor 整理。")
     except RuntimeError:
         raise
     except urllib.error.HTTPError as e:
@@ -1031,7 +1065,7 @@ def run_local_llm(prompt, job, a):
 
 
 def ai_process(transcript, tpl, group, job, a, stage_id):
-    llm = run_codex if a.engine == "codex" else run_local_llm
+    llm = {"codex": run_codex, "cursor": run_cursor}.get(a.engine, run_local_llm)
     start = dt.datetime.fromisoformat(group["start"])
     head = [tpl["prompt"], COMMON_RULES,
             f"用户的补充说明（和上面要求冲突时，以这里为准）：{a.note}" if a.note else "",
@@ -1167,7 +1201,7 @@ def cmd_run(a):
             raise Silent()
 
         start = dt.datetime.fromisoformat(group["start"])
-        engine_name = {"codex": "Codex", "local": "本地模型", "none": "未整理"}[a.engine]
+        engine_name = {"codex": "Codex", "cursor": "Cursor", "local": "本地模型", "none": "未整理"}[a.engine]
 
         def header(tpl_name):
             meta = [f"录音 {start:%Y-%m-%d %H:%M}", f"时长 {group['duration_text']}",
@@ -1295,6 +1329,11 @@ def read_codex_quota(timeout=12):
     finally:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(p.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=3)
+        for f in (p.stdin, p.stdout):
+            with contextlib.suppress(OSError):
+                f.close()
 
 
 def codex_usage():
@@ -1459,6 +1498,18 @@ def cmd_doctor(a):
             ok = code == 0 and "logged in" in (so + se).lower()
             add("codex", "Codex 登录", ok, "已登录" if ok else "未登录", "在终端运行 codex login")
 
+    if a.engine == "cursor":
+        if not shutil.which("cursor-agent"):
+            add("cursor", "Cursor 命令行", False, "没有找到 cursor-agent",
+                "安装 Cursor 命令行（cursor-agent）并登录，或把“整理”换成别的方式")
+        else:
+            code, so, se = quick(["cursor-agent", "status", "--format", "json"])
+            try:
+                ok = bool(json.loads(so).get("isAuthenticated"))
+            except Exception:
+                ok = False
+            add("cursor", "Cursor 登录", ok, "已登录" if ok else "未登录", "在终端运行 cursor-agent login")
+
     if a.asr == "local":
         model = Path(os.path.expanduser(a.whisper_model)) if a.whisper_model else None
         have_model = bool(model and model.is_file())
@@ -1500,12 +1551,13 @@ def main():
     p = sub.add_parser("run")
     p.add_argument("--group", required=True)
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
-    p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
+    p.add_argument("--engine", default="codex", choices=["codex", "cursor", "local", "none"])
     p.add_argument("--template", default="meeting")
     p.add_argument("--note", default="")
     p.add_argument("--folder-token", default="")
     p.add_argument("--codex-model", default="", help="留空用 Codex 自带的默认模型")
     p.add_argument("--codex-effort", default="medium")
+    p.add_argument("--cursor-model", default="", help="留空用 Auto")
     p.add_argument("--local-url", default="http://localhost:11434/v1")
     p.add_argument("--local-model", default="qwen3:8b")
     p.add_argument("--whisper-model", default="", help="whisper.cpp 的 ggml 模型文件路径")
@@ -1532,7 +1584,7 @@ def main():
     p.add_argument("--fresh", action="store_true", help="不用缓存，重新查")
     p = sub.add_parser("doctor")
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
-    p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
+    p.add_argument("--engine", default="codex", choices=["codex", "cursor", "local", "none"])
     p.add_argument("--local-url", default="http://localhost:11434/v1")
     p.add_argument("--whisper-model", default="", help="whisper.cpp 的 ggml 模型文件路径")
     a = ap.parse_args()

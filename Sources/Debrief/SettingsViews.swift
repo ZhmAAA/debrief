@@ -1,7 +1,7 @@
 import ServiceManagement
 import SwiftUI
 
-// 设置窗口：三个分页——使用情况、模板、服务（飞书、Codex、本地）。
+// 设置窗口：三个分页——使用情况、模板、服务（飞书、用量、Codex、Cursor、本地）。
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
@@ -404,6 +404,7 @@ struct ServicesView: View {
     @AppStorage("folderToken") private var folderToken = ""
     @AppStorage("codexModel") private var codexModel = ""
     @AppStorage("codexEffort") private var codexEffort = "medium"
+    @AppStorage("cursorModel") private var cursorModel = ""
     @AppStorage("localURL") private var localURL = "http://localhost:11434/v1"
     @AppStorage("localModel") private var localModel = "qwen3:8b"
     @AppStorage("whisperModel") private var whisperModel = ""
@@ -480,6 +481,9 @@ struct ServicesView: View {
                 Picker("推理强度", selection: $codexEffort) {
                     Text("低").tag("low"); Text("中").tag("medium"); Text("高").tag("high")
                 }
+            }
+            Section("Cursor") {
+                TextField("模型", text: $cursorModel, prompt: Text("留空用 Auto（Cursor 自动选模型）"))
             }
             Section("本地") {
                 LabeledContent("本地录音库") {

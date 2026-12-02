@@ -212,7 +212,7 @@ struct IdleSection: View {
             OptionMenuRow(title: "转写", value: $model.asr,
                           options: [("feishu", "飞书妙记"), ("local", "本地")])
             OptionMenuRow(title: "整理", value: $model.engine,
-                          options: [("codex", "Codex"), ("local", "本地模型"), ("none", "不整理")])
+                          options: [("codex", "Codex"), ("cursor", "Cursor"), ("local", "本地模型"), ("none", "不整理")])
             if model.engine != "none" {
                 TextField("补充说明（可选），如：重点关注价格", text: $model.note)
                     .textFieldStyle(.plain)

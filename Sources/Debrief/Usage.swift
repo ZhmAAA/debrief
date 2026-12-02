@@ -206,7 +206,7 @@ struct UsageStrip: View {
                           alignment: .leading, spacing: 8) {
                     ForEach(items, id: \.info.id) { UsageItem(usage: $0) }
                 }
-                if let warning = model.codexBlockedText {
+                if let warning = model.engineBlockedText {
                     Text(warning).font(.system(size: 11)).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }

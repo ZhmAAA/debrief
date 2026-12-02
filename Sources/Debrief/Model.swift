@@ -337,11 +337,11 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     /// 查订阅用量（已用多少、什么时候重置、积分余额）。流程脚本缓存 5 分钟；fresh 跳过缓存。
-    /// ids 为 nil 时只查面板要用的：设置里打开的订阅，加上整理用的 Codex。
+    /// ids 为 nil 时只查面板要用的：设置里打开的订阅，加上整理正在用的那个。
     func loadUsage(_ ids: [String]? = nil, fresh: Bool = false) async {
         if Snapshot.directory != nil, !usage.isEmpty { return }
         let off = UsageService.hidden(setting(UsageService.hiddenKey, ""))
-        let wanted = ids ?? UsageService.all.map(\.id).filter { !off.contains($0) || ($0 == "codex" && engine == "codex") }
+        let wanted = ids ?? UsageService.all.map(\.id).filter { !off.contains($0) || $0 == engine }
         if ids == nil { usageCheckedAt = Date() }
         await withTaskGroup(of: (String, ServiceUsage?).self) { group in
             for id in wanted {
@@ -360,19 +360,21 @@ final class AppModel: NSObject, ObservableObject {
         Task { await loadUsage() }
     }
 
-    /// 面板里显示的用量：设置里打开的订阅；Codex 关掉了，但整理用的是它而且快用完时照样显示
+    /// 面板里显示的用量：设置里打开的订阅；关掉了，但整理用的是它而且快用完时照样显示
     func panelUsage(hidden: Set<String>) -> [ServiceUsage] {
         UsageService.all.compactMap { s in
             guard let u = usage[s.id], u.ok else { return nil }
             if !hidden.contains(s.id) { return u }
-            return s.id == "codex" && engine == "codex" && u.level != .normal ? u : nil
+            return s.id == engine && u.level != .normal ? u : nil
         }
     }
 
-    /// 整理选的是 Codex，额度又用完了：说清楚现在整理会失败、怎么办
-    var codexBlockedText: String? {
-        guard engine == "codex", usage["codex"]?.ok == true, usage["codex"]?.level == .out else { return nil }
-        return "Codex 额度用完了，重置前用它整理会失败，可以先把“整理”换成本地模型。"
+    /// 整理用的 Codex / Cursor 额度用完了：说清楚现在整理会失败、怎么办
+    var engineBlockedText: String? {
+        guard let u = usage[engine], u.ok, u.level == .out else { return nil }
+        // Codex 用完就不能用；Cursor 有的模型（比如 Auto）可能还能接着用
+        let fail = engine == "codex" ? "会失败" : "可能会失败"
+        return "\(u.info.name) 额度用完了，重置前用它整理\(fail)，可以先把“整理”换成别的方式。"
     }
 
     private func recheckHealth() {
@@ -535,6 +537,7 @@ final class AppModel: NSObject, ObservableObject {
     var hint: String {
         var parts = [asr == "feishu" ? "音频上传到飞书妙记" : "音频不出本机"]
         if engine == "codex" { parts.append("逐字稿交给 Codex 整理") }
+        if engine == "cursor" { parts.append("逐字稿交给 Cursor 整理") }
         if engine == "local" { parts.append("本地模型整理") }
         return parts.joined(separator: " · ")
     }
@@ -609,7 +612,8 @@ final class AppModel: NSObject, ObservableObject {
         Task {
             await refresh()
             notifyBatch(docs: docs, failures: failures)
-            if engine == "codex" { await loadUsage(["codex"], fresh: true) }  // 刚用掉一些，额度重新查一次
+            // 刚用掉一些，额度重新查一次
+            if UsageService.all.contains(where: { $0.id == engine }) { await loadUsage([engine], fresh: true) }
         }
     }
 
@@ -641,6 +645,7 @@ final class AppModel: NSObject, ObservableObject {
                     "--template", tpls.map(\.id).joined(separator: ","),
                     "--codex-model", setting("codexModel", ""),
                     "--codex-effort", setting("codexEffort", "medium"),
+                    "--cursor-model", setting("cursorModel", ""),
                     "--local-url", setting("localURL", "http://localhost:11434/v1"),
                     "--local-model", setting("localModel", "qwen3:8b"),
                     "--whisper-model", setting("whisperModel", ""),

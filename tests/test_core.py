@@ -537,6 +537,97 @@ class CodexTests(TempHome):
 
 
 # ---------- Codex 额度（用假的 codex app-server） ----------
+# ---------- Cursor 调用（用假命令） ----------
+FAKE_CURSOR = r"""#!/bin/sh
+if [ "$1" = "status" ]; then
+  printf '{"status":"ok","isAuthenticated":%s}\n' "${FAKE_AUTHED:-true}"
+  exit 0
+fi
+printf '%s\n' "$@" > "$FAKE_DIR/args"
+pwd > "$FAKE_DIR/cwd"
+cat > "$FAKE_DIR/stdin"
+ws=""; prev=""
+for x in "$@"; do [ "$prev" = "--workspace" ] && ws="$x"; prev="$x"; done
+cp "$ws/.cursor/cli.json" "$FAKE_DIR/cli.json" 2>/dev/null
+if [ -n "$FAKE_FAIL" ]; then echo "$FAKE_FAIL" >&2; exit 1; fi
+printf 'TOPIC: 测试\n正文\n'
+"""
+
+
+class CursorEngineTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        agent = self.bin / "cursor-agent"
+        agent.write_text(FAKE_CURSOR)
+        agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
+        self._env = {k: os.environ.get(k) for k in ("PATH", "FAKE_DIR", "FAKE_FAIL", "FAKE_AUTHED")}
+        os.environ["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        os.environ["FAKE_DIR"] = str(self.tmp)
+        os.environ.pop("FAKE_FAIL", None)
+        os.environ.pop("FAKE_AUTHED", None)
+        self.job = SimpleNamespace(dir=self.tmp / "job")
+        self.job.dir.mkdir()
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        super().tearDown()
+
+    def args(self):
+        return (self.tmp / "args").read_text().splitlines()
+
+    def test_read_only_invocation(self):
+        out = d.run_cursor("整理这段逐字稿", self.job, SimpleNamespace(cursor_model=""))
+        self.assertEqual(out.strip(), "TOPIC: 测试\n正文")
+        args = self.args()
+        self.assertIn("-p", args)
+        self.assertEqual(args[args.index("--mode") + 1], "ask")
+        self.assertEqual(args[args.index("--sandbox") + 1], "enabled")
+        self.assertEqual(args[args.index("--model") + 1], "auto", "模型留空时用 Auto")
+        self.assertEqual((self.tmp / "stdin").read_text(), "整理这段逐字稿")
+
+    def test_tools_denied_in_empty_temp_dir(self):
+        d.run_cursor("x", self.job, SimpleNamespace(cursor_model=""))
+        cwd = Path((self.tmp / "cwd").read_text().strip()).resolve()
+        self.assertIn("debrief-cursor-", cwd.name)
+        self.assertFalse(cwd.exists(), "用完的临时目录要删掉")
+        deny = json.loads((self.tmp / "cli.json").read_text())["permissions"]["deny"]
+        for rule in ("Read(/**)", "Write(/**)", "Shell(*)", "WebFetch(*)", "Mcp(*:*)"):
+            self.assertIn(rule, deny)
+
+    def test_model_passed_when_set(self):
+        d.run_cursor("x", self.job, SimpleNamespace(cursor_model="gpt-5.3-codex"))
+        args = self.args()
+        self.assertEqual(args[args.index("--model") + 1], "gpt-5.3-codex")
+
+    def test_model_not_in_plan_points_to_settings(self):
+        os.environ["FAKE_FAIL"] = ("ActionRequiredError: Gemini 4 Neon is not included in your weekly usage "
+                                   "Buy credits or switch to a Grok model to continue.")
+        with self.assertRaises(RuntimeError) as cm:
+            d.run_cursor("x", self.job, SimpleNamespace(cursor_model="gemini-4-neon"))
+        self.assertIn("设置 › 服务 › Cursor", str(cm.exception))
+
+    def test_not_logged_in(self):
+        os.environ["FAKE_FAIL"] = "Error: Not authenticated. Run agent login."
+        with self.assertRaises(RuntimeError) as cm:
+            d.run_cursor("x", self.job, SimpleNamespace(cursor_model=""))
+        self.assertIn("cursor-agent login", str(cm.exception))
+
+    def test_doctor_checks_login(self):
+        a = SimpleNamespace(asr="feishu", engine="cursor", local_url="", whisper_model="")
+        item = next(i for i in self.call(d.cmd_doctor, a)["items"] if i["id"] == "cursor")
+        self.assertTrue(item["ok"])
+        os.environ["FAKE_AUTHED"] = "false"
+        item = next(i for i in self.call(d.cmd_doctor, a)["items"] if i["id"] == "cursor")
+        self.assertFalse(item["ok"])
+        self.assertIn("cursor-agent login", item["fix"])
+
+
 FAKE_APP_SERVER = r"""#!/bin/sh
 [ "$1" = "app-server" ] || exit 1
 while IFS= read -r line; do
