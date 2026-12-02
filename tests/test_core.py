@@ -535,5 +535,69 @@ class CodexTests(TempHome):
         self.assertIn("设置", str(cm.exception))
 
 
+
+# ---------- Codex 额度（用假的 codex app-server） ----------
+FAKE_APP_SERVER = r"""#!/bin/sh
+[ "$1" = "app-server" ] || exit 1
+while IFS= read -r line; do
+  case "$line" in
+    *'"id": 2'*) printf '%s\n' "$FAKE_QUOTA" ;;
+  esac
+done
+"""
+
+QUOTA_OK = json.dumps({"id": 2, "result": {"ordinaryUsageAllowed": True, "rateLimits": {
+    "primary": {"usedPercent": 95, "windowDurationMins": 10080, "resetsAt": 1796210983},
+    "credits": {"hasCredits": True, "unlimited": False, "balance": "44917.95"},
+    "planType": "pro", "rateLimitReachedType": None}}})
+
+
+class CodexQuotaTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        codex = self.bin / "codex"
+        codex.write_text(FAKE_APP_SERVER)
+        codex.chmod(codex.stat().st_mode | stat.S_IEXEC)
+        self._env = {k: os.environ.get(k) for k in ("PATH", "FAKE_QUOTA")}
+        os.environ["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        os.environ["FAKE_QUOTA"] = QUOTA_OK
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        super().tearDown()
+
+    def quota(self, fresh=False):
+        return self.call(d.cmd_codex_quota, SimpleNamespace(fresh=fresh))
+
+    def test_reads_usage_reset_and_credits(self):
+        q = self.quota(fresh=True)
+        self.assertTrue(q["ok"])
+        self.assertEqual(q["used_percent"], 95)
+        self.assertEqual(q["window_minutes"], 10080)
+        self.assertEqual(q["resets_at"], 1796210983)
+        self.assertEqual(q["credits_balance"], "44917.95")
+        self.assertTrue(q["has_credits"])
+        self.assertTrue(q["usage_allowed"])
+
+    def test_cached_for_a_few_minutes(self):
+        self.quota(fresh=True)
+        os.environ["FAKE_QUOTA"] = json.dumps({"id": 2, "result": {"rateLimits": {
+            "primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 1}}}})
+        self.assertEqual(self.quota()["used_percent"], 95, "5 分钟内直接用缓存")
+        self.assertEqual(self.quota(fresh=True)["used_percent"], 10, "--fresh 重新查")
+
+    def test_unreadable_quota_is_not_ok(self):
+        os.environ["FAKE_QUOTA"] = json.dumps({"id": 2, "result": {}})
+        q = self.quota(fresh=True)
+        self.assertFalse(q["ok"])
+        self.assertIn("Codex", q["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

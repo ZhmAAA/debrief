@@ -81,6 +81,8 @@ final class AppModel: NSObject, ObservableObject {
 
     /// 依赖检查结果（按当前选的转写、整理方式）
     @Published var health: Health?
+    /// Codex 账号额度
+    @Published var codexQuota: CodexQuota?
     /// 首次使用时在面板里问一次要不要开机自动启动
     @Published var showLoginPrompt = false
     /// 插上设备、导入完成后，按上次选的场景和方式自动生成
@@ -330,7 +332,19 @@ final class AppModel: NSObject, ObservableObject {
                     "--local-url", setting("localURL", "http://localhost:11434/v1"),
                     "--whisper-model", setting("whisperModel", "")]
         if let h = try? await Core.decode(Health.self, args) { health = h }
+        if engine == "codex" { await loadCodexQuota() }
     }
+
+    /// Codex 账号额度（本周已用、重置时间、积分余额）。流程脚本缓存 5 分钟；fresh 跳过缓存。
+    func loadCodexQuota(fresh: Bool = false) async {
+        if Snapshot.directory != nil, codexQuota != nil { return }
+        var args = ["codex-quota"]
+        if fresh { args.append("--fresh") }
+        if let q = try? await Core.decode(CodexQuota.self, args) { codexQuota = q }
+    }
+
+    /// 面板里要不要提醒：整理方式选的是 Codex，而且额度快用完了
+    var showQuotaWarning: Bool { engine == "codex" && codexQuota?.ok == true && codexQuota?.isLow == true }
 
     private func recheckHealth() {
         Task { await checkHealth() }
@@ -563,7 +577,11 @@ final class AppModel: NSObject, ObservableObject {
         }
         let docs = batchDocs
         let failures = batchFailures
-        Task { await refresh(); notifyBatch(docs: docs, failures: failures) }
+        Task {
+            await refresh()
+            notifyBatch(docs: docs, failures: failures)
+            if engine == "codex" { await loadCodexQuota(fresh: true) }  // 刚用掉一些，额度重新查一次
+        }
     }
 
     private func runNext() {

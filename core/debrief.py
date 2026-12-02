@@ -1255,6 +1255,83 @@ def cmd_run(a):
         lock_fd.close()
 
 
+QUOTA_CACHE_SECONDS = 300
+
+
+def read_codex_quota(timeout=12):
+    """向 Codex 自带的本地服务（codex app-server，JSON-RPC 走标准输入输出）查账号额度。
+    只是查询，不消耗额度。这个接口在 Codex 里还标着“实验性”，读不到就返回 None。"""
+    import select
+    try:
+        p = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True)
+    except FileNotFoundError:
+        return None
+    try:
+        for msg in ({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"clientInfo": {"name": "debrief", "version": "1"}}},
+                    {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}):
+            p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            ready, _, _ = select.select([p.stdout], [], [], 0.5)
+            if not ready:
+                continue
+            line = p.stdout.readline()
+            if not line:
+                break
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("id") == 2:
+                return m.get("result")
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGTERM)
+
+
+def cmd_codex_quota(a):
+    """Codex 额度：本周（或当前周期）已用多少、什么时候重置、积分余额。缓存 5 分钟，--fresh 跳过缓存。"""
+    cache = HOME / "cache" / "codex_quota.json"
+    if not a.fresh:
+        cached = load_json(cache, None)
+        if cached and time.time() - cached.get("checked_at", 0) < QUOTA_CACHE_SECONDS:
+            out(cached)
+            return 0
+    if not shutil.which("codex"):
+        out({"ok": False, "error": "没有找到 Codex 命令行"})
+        return 0
+    res = read_codex_quota()
+    limits = (res or {}).get("rateLimits") or {}
+    primary = limits.get("primary") or {}
+    if not primary:
+        out({"ok": False, "error": "读不到 Codex 额度（可能是 Codex 版本不支持，或者没有登录）"})
+        return 0
+    credits = limits.get("credits") or {}
+    info = {
+        "ok": True,
+        "used_percent": primary.get("usedPercent"),
+        "window_minutes": primary.get("windowDurationMins"),
+        "resets_at": primary.get("resetsAt"),
+        "has_credits": bool(credits.get("hasCredits")),
+        "unlimited": bool(credits.get("unlimited")),
+        "credits_balance": credits.get("balance"),
+        "plan": limits.get("planType"),
+        "reached": limits.get("rateLimitReachedType"),
+        "usage_allowed": (res or {}).get("ordinaryUsageAllowed", True),
+        "checked_at": time.time(),
+    }
+    save_json(cache, info)
+    out(info)
+    return 0
+
+
 def cmd_doctor(a):
     """检查这次处理要用到的工具和登录状态。required 的项不通过时，App 不会开始处理，并显示 fix。"""
     items = []
@@ -1362,6 +1439,8 @@ def main():
     p = sub.add_parser("locate")
     p.add_argument("--group", required=True)
     p.add_argument("--volume", action="append", help="插着的设备，可以给多个")
+    p = sub.add_parser("codex-quota")
+    p.add_argument("--fresh", action="store_true", help="不用缓存，重新查")
     p = sub.add_parser("doctor")
     p.add_argument("--asr", default="feishu", choices=["feishu", "local"])
     p.add_argument("--engine", default="codex", choices=["codex", "local", "none"])
@@ -1371,7 +1450,7 @@ def main():
     try:
         return {"import": cmd_import, "list": cmd_list, "run": cmd_run, "template": cmd_template,
                 "mark-opened": cmd_mark_opened, "stats": cmd_stats, "account": cmd_account,
-                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor,
+                "hide": cmd_hide, "unhide": cmd_unhide, "doctor": cmd_doctor, "codex-quota": cmd_codex_quota,
                 "locate": cmd_locate}[a.cmd](a) or 0
     except Exception as e:
         out({"error": str(e)})

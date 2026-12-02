@@ -456,6 +456,22 @@ struct ServicesView: View {
                 Picker("推理强度", selection: $codexEffort) {
                     Text("低").tag("low"); Text("中").tag("medium"); Text("高").tag("high")
                 }
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if let q = model.codexQuota {
+                            Text(q.ok ? q.summary : (q.error ?? "读不到"))
+                                .foregroundStyle(q.ok && q.isLow ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                                .textSelection(.enabled)
+                        } else {
+                            Text("读取中…").foregroundStyle(.secondary)
+                        }
+                        Button("刷新") { Task { await model.loadCodexQuota(fresh: true) } }
+                            .controlSize(.small)
+                    }
+                } label: {
+                    Text("额度")
+                    Text("来自 Codex 账号，查询不消耗额度")
+                }
             }
             Section("本地") {
                 LabeledContent("本地录音库") {
@@ -484,6 +500,7 @@ struct ServicesView: View {
             login.reload()
             await model.loadAccount()
             await model.checkHealth()
+            await model.loadCodexQuota()  // 整理方式不是 Codex 时 checkHealth 不查额度，这里补一次
         }
     }
 }

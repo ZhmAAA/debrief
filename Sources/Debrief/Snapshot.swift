@@ -141,7 +141,7 @@ enum Snapshot {
         await both(UsageView(model: model).frame(width: 560), "6-usage", dir, framed: false)
         await shot(TemplatesView(model: model).frame(width: 560, height: 380), "7-templates", dir, dark: false, framed: false)
         model.account = AccountInfo(ok: true, name: "示例用户", avatar: nil, error: nil)
-        await shot(ServicesView(model: model).frame(width: 560, height: 620), "8-services", dir, dark: false, framed: false)
+        await shot(ServicesView(model: model).frame(width: 560, height: 1060), "8-services", dir, dark: false, framed: false)
         if let t = model.templates.first(where: { $0.id == "requirements" }) {
             model.edit(t)
             await shot(TemplateEditorView(model: model, editor: TemplateEditorState(model.editing!)),
